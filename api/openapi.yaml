@@ -6470,11 +6470,43 @@ paths:
         optional `space_id` query param associates the row with a Space the
         caller owns — used by the iOS Capture tab so first-tap captures land
         directly into the active Space without a separate move call.
+
+        **Vault path rules** (every route that takes a vault path: upload,
+        the `/v1/vault/files/{path}` routes, move, history, versions and
+        properties):
+
+        - Relative, `/`-separated, at most 512 characters, with an allowed
+          file extension. No empty segment, no `.` or `..` segment.
+        - A segment holds letters, combining marks and numbers of any script,
+          `.`, `_`, `-` and the space (U+0020). So `My Note.md`, `café.md`
+          and `日本.md` are valid names. A segment cannot start or end with a
+          space, and no other whitespace is allowed (no tab, no-break space
+          or ideographic space). Runs of spaces are kept as sent. Whitespace
+          around the whole path is trimmed.
+        - The path is stored in Unicode NFC. A client may send NFC or NFD
+          (macOS and iOS file names are often NFD): both name the same file,
+          and responses carry the stored (NFC) path. A file stored before
+          this rule keeps its path and is still found by it.
+        - In a URL path (`/v1/vault/files/{path}`), percent-encode each
+          segment on its own (JavaScript `encodeURIComponent` per segment)
+          and leave the `/` between segments as it is. The server decodes
+          each segment once. A segment that decodes to something holding
+          `/`, `\`, NUL or a control character, that is not valid UTF-8, or
+          that has a malformed escape is `400`; so are `%2F` used as a
+          separator, `%2E%2E`, and anything encoded twice (`%252F`).
+        - In a query value (`?path=`), percent-encode as usual, with a space
+          as `%20`: a `+` is read as a plus sign, which is not a valid name
+          character.
+        - Any other character is `400` with `path contains illegal
+          characters`.
       parameters:
         - in: query
           name: path
           required: true
-          description: Tenant-relative file path (e.g. `notes/today.md`).
+          description: >-
+            Tenant-relative file path (e.g. `notes/today.md` or `My Note.md`),
+            under the vault path rules above. Only its last segment is kept:
+            the Space decides the folder. Encode a space as `%20`, not `+`.
           schema: { type: string }
         - in: query
           name: space_id
@@ -6612,10 +6644,12 @@ paths:
           name: path
           required: true
           description: >-
-            Tenant-relative vault path. Served by a Hummingbird `**` wildcard,
-            so it spans multiple `/`-separated segments (e.g.
-            `notes/2026/today.md`), unlike an ordinary single-segment path
-            parameter.
+            Tenant-relative vault path. It spans multiple `/`-separated
+            segments (e.g. `notes/2026/My%20Note.md`), unlike an ordinary
+            single-segment path parameter. Percent-encode each segment on its
+            own and keep the `/` between them; the server decodes each segment
+            once (see the vault path rules on `POST /v1/vault/files`). An
+            encoded slash (`%2F`) inside a segment is `400`.
           schema: { type: string }
       responses:
         '200':
@@ -6635,10 +6669,12 @@ paths:
           name: path
           required: true
           description: >-
-            Tenant-relative vault path. Served by a Hummingbird `**` wildcard,
-            so it spans multiple `/`-separated segments (e.g.
-            `notes/2026/today.md`), unlike an ordinary single-segment path
-            parameter.
+            Tenant-relative vault path. It spans multiple `/`-separated
+            segments (e.g. `notes/2026/My%20Note.md`), unlike an ordinary
+            single-segment path parameter. Percent-encode each segment on its
+            own and keep the `/` between them; the server decodes each segment
+            once (see the vault path rules on `POST /v1/vault/files`). An
+            encoded slash (`%2F`) inside a segment is `400`.
           schema: { type: string }
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
@@ -6666,7 +6702,8 @@ paths:
           required: true
           description: >-
             Tenant-relative vault path of an existing file, spanning
-            `/`-separated segments (e.g. `lore/people/ada.md`).
+            `/`-separated segments (e.g. `lore/people/ada.md`). Percent-encode
+            each segment on its own, as for `GET`.
           schema: { type: string }
         - in: query
           name: note
@@ -7080,7 +7117,11 @@ paths:
         changed. A version with `deleted` true is the commit that removed it.
       security: [{ bearerJWT: [] }]
       parameters:
-        - { name: path, in: query, required: true, schema: { type: string } }
+        - name: path
+          in: query
+          required: true
+          description: A vault path, under the vault path rules on `POST /v1/vault/files` (a space is `%20`).
+          schema: { type: string }
         - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
         - name: before
           in: query
@@ -11594,7 +11635,18 @@ components:
             required: [path, reason]
             properties:
               path: { type: string }
-              reason: { type: string, enum: [unsupported_name, unsupported_type, too_large, hidden, not_a_file] }
+              reason:
+                type: string
+                enum: [unsupported_name, unsupported_type, too_large, hidden, not_a_file]
+                description: >-
+                  Why the path stays on GitHub only. `unsupported_name` is a
+                  name outside the vault path rules (a character other than
+                  letters, marks, numbers, `.`, `_`, `-` and inner spaces; a
+                  segment that starts or ends with a space; a name that is not
+                  Unicode NFC; a segment longer than 199 bytes). A name with
+                  spaces inside, such as `My Note.md`, is a vault file. Names
+                  held under an older rule are looked at again on the next
+                  poll after the rule changes, without a new commit.
         kept:
           type: array
           maxItems: 20
