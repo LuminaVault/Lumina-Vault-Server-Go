@@ -44,7 +44,7 @@ func (m *Module) patchProperties(c *echo.Context) error {
 	}
 	tenant := a.VaultID
 	ctx := c.Request().Context()
-	path, err := historyFilePath(c)
+	path, err := m.queryPath(c, a.VaultID)
 	if err != nil {
 		return err
 	}

@@ -46,10 +46,20 @@ const (
 // only (HeldBadName).
 const MaxSegmentBytes = 199
 
+// HeldRules is the version of the rule Classify applies. It goes up when the
+// rule lets through names it held before, so that a connection whose last
+// pull ran under an older version (Report.Rules) is planned once more even
+// though its remote has not moved, and the names held then become vault
+// files. Version 1 (2026-11) allows spaces inside a name, as SanitizePath
+// does since then.
+const HeldRules = 1
+
 // Classify applies D8's rule to one entry of a remote tree: a path is
 // materialized only when it is a regular file, no segment starts with ".",
 // no segment is longer than MaxSegmentBytes, SanitizePath returns it
-// unchanged and it is at most maxSize bytes. A path with a ".git" segment is
+// unchanged, it is in Unicode NFC (the form the vault gives every name a
+// client sends: taken as it is, an NFD "café.md" would be a second file
+// beside the vault's) and it is at most maxSize bytes. A path with a ".git" segment is
 // hidden before anything else is looked at. The root .gitignore, when it is a
 // regular file within the limit, is IgnoreFile; a .gitignore in a folder is
 // hidden like any other dot-file.
@@ -58,8 +68,9 @@ func Classify(path, mode string, size, maxSize int64) HeldReason {
 }
 
 // classifyEntry is Classify; capNames false leaves out the limit on a name's
-// length, for a path the vault already holds as a file: that one is not
-// taken away because its name is long.
+// length and the NFC rule, for a path the vault already holds as a file: that
+// one is not taken away because its name is long, or was stored before names
+// were normalized.
 func classifyEntry(path, mode string, size, maxSize int64, capNames bool) HeldReason {
 	segments := strings.Split(path, "/")
 	for _, s := range segments {
@@ -84,7 +95,7 @@ func classifyEntry(path, mode string, size, maxSize int64, capNames bool) HeldRe
 			return HeldHidden
 		}
 	}
-	safe, err := vaultfiles.SanitizePath(path)
+	safe, err := sanitizePath(path)
 	if err != nil || safe != path {
 		ext := vaultfiles.Lowercased(vaultfiles.PathExtension(path))
 		if _, ok := vaultfiles.ContentTypeForExtension(ext); !ok {
@@ -93,6 +104,9 @@ func classifyEntry(path, mode string, size, maxSize int64, capNames bool) HeldRe
 		return HeldBadName
 	}
 	if capNames {
+		if !vaultfiles.IsNFC(path) {
+			return HeldBadName
+		}
 		for _, s := range segments {
 			if len(s) > MaxSegmentBytes {
 				return HeldBadName
@@ -104,6 +118,10 @@ func classifyEntry(path, mode string, size, maxSize int64, capNames bool) HeldRe
 	}
 	return Materialized
 }
+
+// sanitizePath is vaultfiles.SanitizePath. A test puts an older rule here, to
+// build the held list a server from before a HeldRules version left behind.
+var sanitizePath = vaultfiles.SanitizePath
 
 // IgnorePath is the one dot-file sync keeps in raw/.
 const IgnorePath = ".gitignore"

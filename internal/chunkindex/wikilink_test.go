@@ -162,3 +162,26 @@ func TestPathsResolveAcrossUnicodeNormalizationForms(t *testing.T) {
 	assert.Equal(t, nfd.VaultFileID, *resolved[0].TargetVaultFileID)
 	assert.Equal(t, nfd.VaultFileID, *resolved[1].TargetVaultFileID)
 }
+
+// Vault names may hold spaces now ("allow spaces in vault paths"), and a name
+// a client sends is stored in NFC. A link written either way finds the file.
+func TestResolveLinksToSpacedAndAccentedNames(t *testing.T) {
+	spaced, cafe, kanji := target("inbox/My Note.md"), target("notes/caf\u00e9 au lait.md"), target("日本/東京 メモ.md")
+	candidates := []WikilinkTarget{spaced, cafe, kanji, target("inbox/other.md")}
+	for raw, want := range map[string]WikilinkTarget{
+		"My Note":                  spaced,
+		"inbox/My Note":            spaced,
+		"inbox/My Note.md":         spaced,
+		"my note":                  spaced, // folded, as a link to a slugified import is
+		"My Note#Heading|the note": spaced,
+		"caf\u00e9 au lait":        cafe,
+		"cafe\u0301 au lait":       cafe, // typed on macOS: NFD
+		"notes/cafe\u0301 au lait": cafe,
+		"東京 メモ":                    kanji,
+		"日本/東京 メモ":                 kanji,
+	} {
+		resolved := ResolveWikilinks([]ParsedWikilink{link(t, raw)}, candidates)
+		require.Equal(t, Resolved, resolved[0].State, "%+q", raw)
+		require.Equal(t, want.VaultFileID, *resolved[0].TargetVaultFileID, "%+q", raw)
+	}
+}

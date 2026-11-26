@@ -1066,7 +1066,7 @@ func TestHeldFilesSurviveAPush(t *testing.T) {
 	l := v.connect()
 	held := map[string]string{
 		".obsidian/app.json": `{"theme":"obsidian"}`,
-		"My Note.md":         "a name the vault cannot hold",
+		"My+Note.md":         "a name the vault cannot hold",
 		"diagram.canvas":     `{"nodes":[]}`,
 	}
 	// What a pull leaves behind (E4.9): the entries are in the index and in
@@ -1129,7 +1129,7 @@ func TestDisconnectedRemovesTheRemote(t *testing.T) {
 		url, err := r.RemoteURL()
 		require.NoError(t, err)
 		require.Equal(t, v.gh.URL+"/"+l.name+".git", url)
-		require.NoError(t, r.SetHeld([]string{"My Note.md"}))
+		require.NoError(t, r.SetHeld([]string{"My+Note.md"}))
 	})
 
 	// A new connection made before the removal ran keeps its remote.
@@ -1152,7 +1152,7 @@ func TestDisconnectedRemovesTheRemote(t *testing.T) {
 		require.Empty(t, refs)
 		heldPaths, err := r.Held()
 		require.NoError(t, err)
-		require.Equal(t, []string{"My Note.md"}, heldPaths, "the held list stays (D8)")
+		require.Equal(t, []string{"My+Note.md"}, heldPaths, "the held list stays (D8)")
 	})
 	cfg, err := os.ReadFile(filepath.Join(v.raw(l.vault), ".git", "config"))
 	require.NoError(t, err)

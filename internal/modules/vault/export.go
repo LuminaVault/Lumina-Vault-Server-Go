@@ -38,6 +38,7 @@ const (
 
 	zipVersion          = 20
 	zipFlagDescriptor   = 0x0008
+	zipFlagUTF8         = 0x0800
 	sigLocalHeader      = 0x04034b50
 	sigCentralHeader    = 0x02014b50
 	sigDataDescriptor   = 0x08074b50
@@ -455,10 +456,23 @@ func (z *zipStream) finish() error {
 	return z.write(end)
 }
 
+// zipNameFlags is the language encoding flag (bit 11) for a name that is not
+// ASCII. Without it an unzip tool reads the name's bytes as code page 437, and
+// "café.md" comes out as "caf├⌐.md". Go-only: Swift's writer never set it. An
+// ASCII name's header is the same bytes as before.
+func zipNameFlags(name string) uint16 {
+	for i := range len(name) {
+		if name[i] >= 0x80 {
+			return zipFlagUTF8
+		}
+	}
+	return 0
+}
+
 func localHeader(name string, dosTime, dosDate uint16, crc, size uint32) []byte {
-	flags := uint16(0)
+	flags := zipNameFlags(name)
 	if crc == 0 && size == 0 {
-		flags = zipFlagDescriptor
+		flags |= zipFlagDescriptor
 	}
 	out := make([]byte, 0, 30+len(name))
 	out = binary.LittleEndian.AppendUint32(out, sigLocalHeader)
@@ -476,9 +490,9 @@ func localHeader(name string, dosTime, dosDate uint16, crc, size uint32) []byte 
 }
 
 func (e zipEntry) centralHeader() []byte {
-	flags := uint16(0)
+	flags := zipNameFlags(e.name)
 	if e.descriptor {
-		flags = zipFlagDescriptor
+		flags |= zipFlagDescriptor
 	}
 	out := make([]byte, 0, 46+len(e.name))
 	out = binary.LittleEndian.AppendUint32(out, sigCentralHeader)

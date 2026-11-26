@@ -137,7 +137,7 @@ func TestFilesWrite(t *testing.T) {
 	t.Run("refuses a path that is not sanitized and a wrong content type", func(t *testing.T) {
 		_, files := indexedFiles(t, v)
 		u := v.user("trial")
-		for _, path := range []string{" inbox/a.md", "../escape.md", "inbox/My Note.md", "/abs.md"} {
+		for _, path := range []string{" inbox/a.md", "../escape.md", "inbox/My+Note.md", "inbox/My Note /a.md", "/abs.md"} {
 			_, err := files.Write(ctx, WriteInput{Vault: u, Actor: u, Path: path, Data: []byte("x")})
 			require.Equal(t, http.StatusBadRequest, errStatus(t, err), path)
 		}

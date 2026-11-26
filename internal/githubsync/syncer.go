@@ -630,7 +630,11 @@ func (s *Syncer) attempt(ctx context.Context, vault uuid.UUID, pull bool) {
 		}
 		if !moved {
 			s.deliveriesDone(ctx, conn, started)
-			pull = false
+			// Nothing to bring, unless the held list is from before a change
+			// of rule (HeldRules): then one pull looks at it again, and the
+			// names the vault can hold now become its files (D8). That pull
+			// stamps the report, so it happens once.
+			pull = conn.Report.Stale()
 		}
 	}
 	if !pull && conn.ErrorCode == nil && s.peekUpToDate(conn) {
