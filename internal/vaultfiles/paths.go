@@ -128,15 +128,18 @@ func IsNFC(path string) bool { return norm.NFC.IsNormalString(path) }
 // A segment is refused, with SanitizePath's message, when an escape is
 // malformed, when it does not decode to UTF-8 (which also rules out overlong
 // forms such as %C0%AF), or when it decodes to something that holds "/", "\",
-// NUL or another control character: an encoded slash must not become a
-// separator. "%2E%2E" decodes to "..", which SanitizePath refuses with every
-// other "..", and a doubly encoded "%252F" decodes to the text "%2F", whose
-// "%" is illegal.
+// NUL or another control character, or to a dot segment: an encoded slash
+// must not become a separator, and "%2E%2E" is refused here, with the message
+// Swift gave it, before SanitizePath could meet it as "..". A doubly encoded
+// "%252F" decodes to the text "%2F", whose "%" is illegal.
 func DecodeCatchAll(segments []string) (string, error) {
 	decoded := make([]string, 0, len(segments))
 	for _, raw := range segments {
 		s, ok := percentDecodeSegment(raw)
 		if !ok || !utf8.ValidString(s) || strings.IndexFunc(s, notInDecodedSegment) >= 0 {
+			return "", errIllegalCharacters()
+		}
+		if s != raw && (s == "." || s == "..") {
 			return "", errIllegalCharacters()
 		}
 		decoded = append(decoded, s)

@@ -124,8 +124,6 @@ func TestDecodeCatchAll(t *testing.T) {
 		"日本.md":                      "日本.md",        // sent raw
 		"inbox/a+b.md":               "inbox/a+b.md", // a plus is a plus; SanitizePath refuses it
 		"%69nbox/doc%2Emd":           "inbox/doc.md",
-		"%2E%2E/doc.md":              "../doc.md", // a dot segment once decoded: SanitizePath's
-		"inbox/%2e%2e/doc.md":        "inbox/../doc.md",
 		"inbox/a%2520b.md":           "inbox/a%20b.md", // decoded once, never twice
 		"inbox/..%252F..%252Fdoc.md": "inbox/..%2F..%2Fdoc.md",
 	} {
@@ -135,6 +133,10 @@ func TestDecodeCatchAll(t *testing.T) {
 	}
 	for name, raw := range map[string]string{
 		"an encoded slash":                   "inbox%2Fdoc.md",
+		"encoded dots":                       "%2E%2E/doc.md",
+		"encoded dots, lowercase":            "inbox/%2e%2e/doc.md",
+		"one encoded dot of two":             "inbox/.%2E/doc.md",
+		"an encoded dot segment":             "inbox/%2E/doc.md",
 		"an encoded slash, lowercase":        "inbox%2fdoc.md",
 		"traversal behind an encoded slash":  "inbox/..%2F..%2Fdoc.md",
 		"only an encoded slash":              "%2F",
