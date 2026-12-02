@@ -297,7 +297,7 @@ github.com/klauspost/compress/internal/regmask
 github.com/klauspost/compress/internal/snapref
 github.com/klauspost/compress/zstd
 github.com/klauspost/compress/zstd/internal/xxhash
-# github.com/labstack/echo/v5 v5.4.6
+# github.com/labstack/echo/v5 v5.4.7
 ## explicit; go 1.25.0
 github.com/labstack/echo/v5
 github.com/labstack/echo/v5/middleware
@@ -395,7 +395,7 @@ github.com/pjbgf/sha1cd/ubc
 # github.com/power-devops/perfstat v0.0.0-20260916203055-22a1a467d9f0
 ## explicit; go 1.14
 github.com/power-devops/perfstat
-# github.com/pressly/goose/v3 v3.30.1
+# github.com/pressly/goose/v3 v3.30.2
 ## explicit; go 1.26.0
 github.com/pressly/goose/v3
 github.com/pressly/goose/v3/database
@@ -404,6 +404,7 @@ github.com/pressly/goose/v3/internal/controller
 github.com/pressly/goose/v3/internal/dialects
 github.com/pressly/goose/v3/internal/gooseutil
 github.com/pressly/goose/v3/internal/legacystore
+github.com/pressly/goose/v3/internal/retry
 github.com/pressly/goose/v3/internal/sqlparser
 github.com/pressly/goose/v3/lock
 github.com/pressly/goose/v3/lock/internal/store
@@ -415,9 +416,6 @@ github.com/santhosh-tekuri/jsonschema/v6/kind
 # github.com/sergi/go-diff v1.3.2-0.20230802210424-5b0b94c5c0d3
 ## explicit; go 1.13
 github.com/sergi/go-diff/diffmatchpatch
-# github.com/sethvargo/go-retry v0.5.0
-## explicit; go 1.25
-github.com/sethvargo/go-retry
 # github.com/shirou/gopsutil/v4 v4.26.10
 ## explicit; go 1.26.0
 github.com/shirou/gopsutil/v4/common
@@ -631,7 +629,7 @@ golang.org/x/mod/internal/lazyregexp
 golang.org/x/mod/modfile
 golang.org/x/mod/module
 golang.org/x/mod/semver
-# golang.org/x/net v0.62.0
+# golang.org/x/net v0.63.0
 ## explicit; go 1.26.0
 golang.org/x/net/context
 golang.org/x/net/http/httpguts
