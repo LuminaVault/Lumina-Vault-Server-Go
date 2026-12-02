@@ -185,10 +185,8 @@ func TestNFCAndNFDAreOneFile(t *testing.T) {
 func TestFileStoredAsNFDBeforeTheRule(t *testing.T) {
 	v := setup(t)
 	u := v.user("trial")
-	ctx := context.Background()
 	legacy := "inbox/" + cafeNFD
-	_, err := v.module.files.Write(ctx, WriteInput{Vault: u, Actor: u, Path: legacy, Data: []byte("old")})
-	require.NoError(t, err)
+	v.storedBeforeTheRule(u, legacy, "old")
 	require.Equal(t, []string{legacy}, v.paths(u))
 	nfd := "/v1/vault/files/inbox/" + url.PathEscape(cafeNFD)
 	md := map[string]string{"Content-Type": "text/markdown"}

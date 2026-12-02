@@ -3,6 +3,8 @@ package vaultfiles
 import (
 	"lumina/internal/swiftstr"
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // maxSlugSegment caps one slugified path segment, in Characters.
@@ -10,10 +12,11 @@ const maxSlugSegment = 80
 
 // SlugifySegment is bulk import's segment rule: lowercase, letters, numbers, `.`
 // and `_` kept, every other run of Characters one `-`, dashes trimmed, at most 80
-// Characters. An empty result is "x", so a segment never vanishes from a path.
+// Characters, in Unicode NFC like every new vault path. An empty result is "x",
+// so a segment never vanishes from a path.
 func SlugifySegment(s string) string {
 	if out := FoldSegment(s); out != "" {
-		return out
+		return norm.NFC.String(out)
 	}
 	return "x"
 }

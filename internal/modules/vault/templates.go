@@ -70,12 +70,14 @@ func location(tz string) (*time.Location, error) {
 }
 
 // noteFileName turns a title into a name SanitizePath accepts: letters, marks,
-// numbers, '.', '_' and '-'. Other runs become one '-'; at most 120 bytes.
+// numbers, '.', '_', '-' and spaces (U+0020) are kept, each run of anything
+// else becomes one '-', and spaces, dashes and dots are trimmed from both ends
+// (a segment may not start or end with a space). At most 120 bytes.
 func noteFileName(title string) string {
 	var b strings.Builder
 	dash := false
 	for _, r := range strings.TrimSpace(title) {
-		if unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || r == '_' || r == '.' {
+		if unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || r == '_' || r == '.' || r == ' ' {
 			if b.Len()+utf8.RuneLen(r) > 120 {
 				break
 			}
@@ -88,7 +90,7 @@ func noteFileName(title string) string {
 			dash = true
 		}
 	}
-	name := strings.Trim(b.String(), "-.")
+	name := strings.Trim(b.String(), "-. ")
 	if name == "" {
 		name = "untitled"
 	}
@@ -261,7 +263,9 @@ func (m *Module) noteFromTemplate(c *echo.Context) error {
 	if spaceID != nil {
 		spaceName = m.spaceName(ctx, tenant, *spaceID)
 	}
-	path, err := vaultfiles.CleanPath(folder + "/" + noteFileName(title) + ".md")
+	// A note stored under another normalization form of the name is the note
+	// that exists (PathFor), not room for a second one.
+	path, err := m.files.PathFor(ctx, tenant, folder+"/"+noteFileName(title)+".md")
 	if err != nil {
 		return err
 	}

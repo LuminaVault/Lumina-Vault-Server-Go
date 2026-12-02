@@ -700,11 +700,17 @@ func (r *notionRun) attachment(item *notionItem) (VaultNotionImportFileStatus, e
 			return "", err
 		}
 	}
-	existing, err := r.i.store.FindByPath(r.ctx, r.tenant, item.saved)
+	// item.saved is NFC (SlugifySegment); a file an older import stored under
+	// another normalization form of it is replaced in place, not twinned.
+	saved, _, err := r.i.store.Spelling(r.ctx, r.tenant, item.saved, item.saved)
 	if err != nil {
 		return "", err
 	}
-	target, err := vaultfiles.ResolveInside(r.i.paths.Raw(r.tenant), item.saved)
+	existing, err := r.i.store.FindByPath(r.ctx, r.tenant, saved)
+	if err != nil {
+		return "", err
+	}
+	target, err := vaultfiles.ResolveInside(r.i.paths.Raw(r.tenant), saved)
 	if err != nil {
 		return "", err
 	}
@@ -743,7 +749,7 @@ func (r *notionRun) attachment(item *notionItem) (VaultNotionImportFileStatus, e
 	vaultgit.Touch(r.tenant, "import", "", "")
 	provenance := notionProvenance
 	if _, err := r.i.store.Upsert(r.ctx, vaultfiles.UpsertParams{
-		TenantID: r.tenant, SpaceID: &r.spaceID, Path: item.saved, ContentType: contentType,
+		TenantID: r.tenant, SpaceID: &r.spaceID, Path: saved, ContentType: contentType,
 		SizeBytes: size, SHA256: digest, Metadata: &vaultfiles.Metadata{Provenance: &provenance},
 	}); err != nil {
 		return "", err

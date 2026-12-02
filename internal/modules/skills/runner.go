@@ -33,6 +33,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Runner is SkillRunner: a skill's body run through the routed transport with
@@ -511,6 +512,11 @@ func validateRelativePath(path string) (string, error) {
 func (r *Runner) persistVaultFile(ctx context.Context, tenant uuid.UUID, path, content, contentType string, spaceID *uuid.UUID) error {
 	safe, err := validateRelativePath(path)
 	if err != nil {
+		return err
+	}
+	// A new file is stored in NFC; one already stored under another
+	// normalization form of the name is written in place.
+	if safe, _, err = vaultfiles.Spelling(ctx, r.pool, tenant, safe, norm.NFC.String(safe)); err != nil {
 		return err
 	}
 	if err := r.paths.EnsureTenantDirectories(tenant); err != nil {

@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Limits and names from ImportService.
@@ -480,7 +481,8 @@ func Slugify(name string) string {
 	if swiftstr.Count(result) < 2 {
 		return ImportedSlug
 	}
-	return result
+	// In NFC, like every new vault path (vaultfiles.CleanPath).
+	return norm.NFC.String(result)
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
