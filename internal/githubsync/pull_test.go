@@ -3,6 +3,7 @@ package githubsync_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"lumina/internal/chunkindex"
 	"lumina/internal/embedding"
 	"lumina/internal/githubapp/githubapptest"
@@ -532,7 +533,7 @@ const submodule = "1234567890abcdef1234567890abcdef12345678"
 func heldEntries() map[string]*githubapptest.Entry {
 	return map[string]*githubapptest.Entry{
 		".obsidian/app.json":     text(`{"theme":"dark"}`),
-		"My Note.md":             text("a name with a space"),
+		"My+Note.md":             text("a name with a plus sign"),
 		"board.canvas":           text("{}"),
 		"link.md":                {Mode: "120000", Data: []byte("ok.md")},
 		"big.pdf":                {Data: bytes.Repeat([]byte("p"), 6<<20)},
@@ -584,7 +585,7 @@ func TestHeldFilesStayOnGitHub(t *testing.T) {
 		reasons[h.Path] = h.Reason
 	}
 	require.Equal(t, map[string]githubsync.HeldReason{
-		".obsidian/app.json": githubsync.HeldHidden, "My Note.md": githubsync.HeldBadName,
+		".obsidian/app.json": githubsync.HeldHidden, "My+Note.md": githubsync.HeldBadName,
 		"board.canvas": githubsync.HeldUnsupported, "link.md": githubsync.HeldNotAFile, "big.pdf": githubsync.HeldTooLarge,
 		"vendor/lib": githubsync.HeldNotAFile, "odd\nname.md": githubsync.HeldBadName,
 		"_deleted_1_abc_note.md": githubsync.HeldHidden, "sub/.gitignore": githubsync.HeldHidden,
@@ -604,9 +605,9 @@ func TestHeldFilesStayOnGitHub(t *testing.T) {
 	// A held file arrives while the vault also changed: a merge, and the
 	// pushed merge commit still has it. A held file GitHub edits is updated
 	// there and stays out of the vault.
-	held["Another Note.md"] = text("second")
-	held["My Note.md"] = text("a name with a space, edited on GitHub")
-	theirs = pe.remote(l, map[string]*githubapptest.Entry{"Another Note.md": held["Another Note.md"], "My Note.md": held["My Note.md"]})
+	held["Another+Note.md"] = text("second")
+	held["My+Note.md"] = text("a name with a plus sign, edited on GitHub")
+	theirs = pe.remote(l, map[string]*githubapptest.Entry{"Another+Note.md": held["Another+Note.md"], "My+Note.md": held["My+Note.md"]})
 	pe.upload(l.vault, "mine.md", "local, edited twice")
 	pe.listen(nil)
 	ours := pe.flush(l.vault)
@@ -615,16 +616,16 @@ func TestHeldFilesStayOnGitHub(t *testing.T) {
 	merge := pe.synced(l)
 	require.Equal(t, []string{ours, theirs}, pe.gh.Git.Parents(l.repo, merge))
 	requireHeldOnRemote(t, pe, l, held)
-	require.NotContains(t, pe.disk(l.vault), "Another Note.md")
+	require.NotContains(t, pe.disk(l.vault), "Another+Note.md")
 	require.Equal(t, len(held), pe.row(l.vault).Report.HeldCount)
 
 	// Killed between writing the held list and moving the ref: the list
 	// names a path the index does not have yet. The next save, commit and
 	// pull lose nothing.
-	held["Third Note.md"] = text("third")
-	pe.remote(l, map[string]*githubapptest.Entry{"Third Note.md": held["Third Note.md"]})
+	held["Third+Note.md"] = text("third")
+	pe.remote(l, map[string]*githubapptest.Entry{"Third+Note.md": held["Third+Note.md"]})
 	require.NoError(t, pe.committer.WithRepo(context.Background(), l.vault, func(r *vaultgit.Repo) error {
-		return r.SetHeld(append(pe.held(l.vault), "Third Note.md"))
+		return r.SetHeld(append(pe.held(l.vault), "Third+Note.md"))
 	}))
 	pe.upload(l.vault, "mine.md", "after the crash")
 	pe.flush(l.vault)
@@ -980,7 +981,7 @@ func TestPullLimits(t *testing.T) {
 	l := pe.connect()
 	pe.seed(l, map[string]string{"a.md": "one"})
 	// Held files do not count: only what the vault would hold.
-	pe.remote(l, map[string]*githubapptest.Entry{"b.md": text("2"), "c.md": text("3"), "My Note.md": text("held"), ".obsidian/x.json": text("{}")})
+	pe.remote(l, map[string]*githubapptest.Entry{"b.md": text("2"), "c.md": text("3"), "My+Note.md": text("held"), ".obsidian/x.json": text("{}")})
 	pe.pullNow(l)
 	require.Equal(t, githubsync.StateActive, pe.row(l.vault).State, "three files: at the limit")
 	require.Equal(t, "3", pe.disk(l.vault)["c.md"])
@@ -1253,4 +1254,113 @@ func TestRemoteTreeWithADotGitPathIsNotMerged(t *testing.T) {
 			require.Zero(t, pe.gh.GitForced())
 		})
 	}
+}
+
+// MARK: HeldRules
+
+// The 1.0 ticket "allow spaces in vault paths": a remote "My Note.md" that a
+// server from before the change held becomes a vault file on the next poll,
+// although the remote has not moved since. It happens once: the report is
+// stamped with the rule's version, and the poll after it is one listing again.
+func TestHeldNameSyncsAfterTheRuleChanges(t *testing.T) {
+	pe := newPullEnv(t)
+	l := pe.connect()
+	pe.seed(l, map[string]string{"mine.md": "local"})
+	ctx := context.Background()
+
+	// The server before HeldRules 1: a space is not a name character.
+	restore := githubsync.SetSanitizePath(func(p string) (string, error) {
+		if strings.Contains(p, " ") {
+			return "", errors.New("path contains illegal characters")
+		}
+		return vaultfiles.SanitizePath(p)
+	})
+	t.Cleanup(restore)
+	spaced, nfd := "notes/My Note.md", "cafe\u0301.md"
+	theirs := pe.remote(l, map[string]*githubapptest.Entry{
+		spaced: text("# Spaced\n\nheld until the rule changed\n"), "ok.md": text("fine"),
+		".obsidian/app.json": text("{}"), nfd: text("not NFC"),
+	})
+	pe.pullNow(l)
+	require.Equal(t, []string{".obsidian/app.json", nfd, spaced}, pe.held(l.vault))
+	require.NotContains(t, pe.disk(l.vault), spaced)
+	require.Equal(t, []string{"mine.md", "ok.md"}, pe.rowPaths(l.vault))
+	head := pe.head(l.vault)
+	// That server's report had no version.
+	_, err := pe.pool.Exec(ctx, `UPDATE github_sync_connections SET report = report - 'rules' WHERE vault_id = $1`, l.vault)
+	require.NoError(t, err)
+	require.True(t, pe.row(l.vault).Report.Stale())
+
+	// The deploy. Nobody touches the repository.
+	restore()
+	require.Equal(t, theirs, pe.tip(l), "the remote has not moved")
+	_, err = pe.syncer.Poll(ctx)
+	require.NoError(t, err)
+	pe.idle(l.vault)
+
+	require.Equal(t, "# Spaced\n\nheld until the rule changed\n", pe.disk(l.vault)[spaced])
+	require.Equal(t, []string{"mine.md", spaced, "ok.md"}, pe.rowPaths(l.vault))
+	row := pe.fileRow(l.vault, spaced)
+	require.NotNil(t, row)
+	_, _, hasMemory := pe.memory(l.vault, row.ID)
+	require.True(t, hasMemory, "the note went through the vault's write pipeline")
+	// What is still not a vault name stays held: a dot-folder, and a name
+	// that is not NFC.
+	require.Equal(t, []string{".obsidian/app.json", nfd}, pe.held(l.vault))
+	c := pe.row(l.vault)
+	require.Equal(t, 2, c.Report.HeldCount)
+	require.Equal(t, githubsync.HeldRules, c.Report.Rules)
+	require.False(t, c.Report.Stale())
+	require.Nil(t, c.ErrorCode)
+	require.Equal(t, head, pe.head(l.vault), "nothing was merged: no commit, no ref move")
+	require.Equal(t, theirs, pe.tip(l), "and nothing was pushed")
+	requireHeldOnRemote(t, pe, l, map[string]*githubapptest.Entry{
+		spaced: text("# Spaced\n\nheld until the rule changed\n"), ".obsidian/app.json": text("{}"), nfd: text("not NFC"),
+	})
+
+	// Once: the next poll is one listing, and no fetch.
+	requests := pe.gitRequests()
+	_, err = pe.syncer.Poll(ctx)
+	require.NoError(t, err)
+	pe.idle(l.vault)
+	require.Equal(t, requests+1, pe.gitRequests(), "one listing, no fetch")
+
+	// The file is an ordinary vault file now: an edit reaches GitHub under
+	// the same name, and nothing held is lost on the way.
+	pe.upload(l.vault, spaced, "# Spaced\n\nedited in the vault\n")
+	pe.flush(l.vault)
+	pe.synced(l)
+	got := pe.remoteEntries(l)
+	require.Equal(t, "# Spaced\n\nedited in the vault\n", string(got[spaced].Data))
+	require.Equal(t, "not NFC", string(got[nfd].Data))
+	require.Equal(t, "{}", string(got[".obsidian/app.json"].Data))
+}
+
+// A held list from an older rule with nothing in it the vault can hold now is
+// looked at once too, and stamped: the connection is not planned on every poll.
+func TestStaleHeldListWithNothingToTakeIsStampedOnce(t *testing.T) {
+	pe := newPullEnv(t)
+	l := pe.connect()
+	pe.seed(l, map[string]string{"mine.md": "local"})
+	ctx := context.Background()
+	pe.remote(l, map[string]*githubapptest.Entry{".obsidian/app.json": text("{}"), "ok.md": text("fine")})
+	pe.pullNow(l)
+	_, err := pe.pool.Exec(ctx, `UPDATE github_sync_connections SET report = report - 'rules' WHERE vault_id = $1`, l.vault)
+	require.NoError(t, err)
+	head, disk := pe.head(l.vault), pe.disk(l.vault)
+
+	_, err = pe.syncer.Poll(ctx)
+	require.NoError(t, err)
+	pe.idle(l.vault)
+	c := pe.row(l.vault)
+	require.Equal(t, githubsync.HeldRules, c.Report.Rules)
+	require.Equal(t, 1, c.Report.HeldCount)
+	require.Equal(t, []string{".obsidian/app.json"}, pe.held(l.vault))
+	require.Equal(t, head, pe.head(l.vault))
+	require.Equal(t, disk, pe.disk(l.vault))
+	requests := pe.gitRequests()
+	_, err = pe.syncer.Poll(ctx)
+	require.NoError(t, err)
+	pe.idle(l.vault)
+	require.Equal(t, requests+1, pe.gitRequests(), "one listing, no fetch")
 }

@@ -18,6 +18,9 @@ import (
 	"net/http"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // maxPathCharacters is sanitizePath's limit, in Swift Characters.
@@ -59,14 +62,20 @@ func ContentTypeForExtension(ext string) (string, bool) {
 
 // SanitizePath is VaultController.sanitizePath, the first half of the path
 // traversal boundary: a client path becomes a relative path whose segments are
-// all letters, marks, numbers, ".", "_" or "-", with an allowed extension. The
-// checks run in Swift's order, because each has its own message on the wire.
+// all letters, marks, numbers, ".", "_", "-" or a space, with an allowed
+// extension. The checks run in Swift's order, because each has its own message
+// on the wire.
 //
-// It sees the path as Swift's handler does, so a route must not decode it. A
-// query parameter arrives decoded (wire.QueryValue). A catch-all path parameter
-// arrives raw, because Hummingbird's router never decodes (wire.RawPath), and
-// "%" is an illegal character here: "inbox/caf%C3%A9.md" is a 400 even though
-// upload can store "inbox/café.md".
+// Go-only since the 1.0 ticket "allow spaces in vault paths" (2026-11-19): a
+// segment may hold spaces (U+0020 only, no tab, no-break space or other
+// Unicode space), but not at either end, where Windows and git lose them.
+// Swift refused every space. Runs of spaces are kept as they are.
+//
+// It only validates, and returns the path it was given (less the whitespace
+// around it): it also runs on paths read back from vault_files, which must
+// keep meaning the file they name. CleanPath is the one for a path a client
+// sends. A route's catch-all arrives percent-encoded (wire.RawPath) and "%"
+// is illegal here, so it goes through DecodeCatchAll first.
 func SanitizePath(raw string) (string, error) {
 	trimmed := swiftstr.TrimWhitespacesAndNewlines(raw)
 	if trimmed == "" || swiftstr.Count(trimmed) > maxPathCharacters {
@@ -82,8 +91,8 @@ func SanitizePath(raw string) (string, error) {
 		}
 	}
 	for _, s := range segments {
-		if strings.IndexFunc(s, notAllowedInSegment) >= 0 {
-			return "", badRequest("path contains illegal characters")
+		if strings.IndexFunc(s, notAllowedInSegment) >= 0 || strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") {
+			return "", errIllegalCharacters()
 		}
 	}
 	ext := Lowercased(PathExtension(trimmed))
@@ -92,6 +101,94 @@ func SanitizePath(raw string) (string, error) {
 	}
 	return trimmed, nil
 }
+
+// CleanPath is SanitizePath for a path a client names: the path is put in
+// Unicode NFC first, so "café.md" typed on one device (NFC) and sent by
+// macOS or iOS from a file name (NFD) are one vault path, not two files that
+// look the same. Both forms must pass SanitizePath.
+//
+// Files stored before this rule may have a path that is not NFC; they are
+// found by their exact bytes (vault.Files falls back to them), and nothing
+// here renames them.
+func CleanPath(raw string) (string, error) {
+	if _, err := SanitizePath(raw); err != nil {
+		return "", err
+	}
+	return SanitizePath(norm.NFC.String(raw))
+}
+
+// IsNFC reports whether path is in Unicode NFC, the form CleanPath returns.
+func IsNFC(path string) bool { return norm.NFC.IsNormalString(path) }
+
+// DecodeCatchAll turns the raw segments of a route's catch-all
+// (wire.PathSegments) into the path they name, for CleanPath: each segment is
+// percent-decoded once, then the segments are joined with "/". Swift never
+// decoded, so "caf%C3%A9.md" and "My%20Note.md" were 400s there.
+//
+// A segment is refused, with SanitizePath's message, when an escape is
+// malformed, when it does not decode to UTF-8 (which also rules out overlong
+// forms such as %C0%AF), or when it decodes to something that holds "/", "\",
+// NUL or another control character, or to a dot segment: an encoded slash
+// must not become a separator, and "%2E%2E" is refused here, with the message
+// Swift gave it, before SanitizePath could meet it as "..". A doubly encoded
+// "%252F" decodes to the text "%2F", whose "%" is illegal.
+func DecodeCatchAll(segments []string) (string, error) {
+	decoded := make([]string, 0, len(segments))
+	for _, raw := range segments {
+		s, ok := percentDecodeSegment(raw)
+		if !ok || !utf8.ValidString(s) || strings.IndexFunc(s, notInDecodedSegment) >= 0 {
+			return "", errIllegalCharacters()
+		}
+		if s != raw && (s == "." || s == "..") {
+			return "", errIllegalCharacters()
+		}
+		decoded = append(decoded, s)
+	}
+	return strings.Join(decoded, "/"), nil
+}
+
+func notInDecodedSegment(r rune) bool {
+	return r == '/' || r == '\\' || r == utf8.RuneError || unicode.IsControl(r)
+}
+
+// percentDecodeSegment decodes every "%XX" of s, and nothing else: a "+" stays
+// a "+". False when a "%" is not followed by two hex digits.
+func percentDecodeSegment(s string) (string, bool) {
+	if !strings.Contains(s, "%") {
+		return s, true
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' {
+			out = append(out, s[i])
+			continue
+		}
+		if i+2 >= len(s) {
+			return "", false
+		}
+		hi, lo := unhex(s[i+1]), unhex(s[i+2])
+		if hi < 0 || lo < 0 {
+			return "", false
+		}
+		out = append(out, byte(hi<<4|lo)) //nolint:gosec // two hex digits
+		i += 2
+	}
+	return string(out), true
+}
+
+func unhex(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+func errIllegalCharacters() *wire.Error { return badRequest("path contains illegal characters") }
 
 // ValidateContentType is VaultController.validateContentType. Parameters after
 // ";" are ignored. ext is expected lowercase, as Lowercased(PathExtension(p)).
@@ -164,7 +261,11 @@ func unsupportedExtension(ext string) *wire.Error {
 	return badRequest("unsupported file extension `" + ext + "`")
 }
 
-// notAllowedInSegment is the complement of CharacterSet.alphanumerics plus
+// notAllowedInSegment is the complement of what a path segment may hold: the
+// name characters of notNameCharacter, and (Go-only) the space.
+func notAllowedInSegment(r rune) bool { return r != ' ' && notNameCharacter(r) }
+
+// notNameCharacter is the complement of CharacterSet.alphanumerics plus
 // "._-". Foundation documents alphanumerics as the General Categories L*, M*
 // and N*, so non-ASCII letters and combining marks are legal.
 //
@@ -173,7 +274,7 @@ func unsupportedExtension(ext string) *wire.Error {
 // only here, all letters, marks or numbers by Go's tables. So this can accept a
 // name in a recent script that Swift refuses, but no dot or separator. Linux's
 // CoreFoundation tables, the ones production uses, were not measured.
-func notAllowedInSegment(r rune) bool {
+func notNameCharacter(r rune) bool {
 	if r == '.' || r == '_' || r == '-' {
 		return false
 	}
@@ -181,14 +282,14 @@ func notAllowedInSegment(r rune) bool {
 }
 
 // SafeFileName is MultimodalIngestionService.safeFileName: each run of characters
-// that aren't allowed in a segment becomes one "-", the result is cut to 180
+// that aren't name characters (a space is not one) becomes one "-", the result is cut to 180
 // characters, and "-" is trimmed from both ends. So "---" is empty, and SanitizePath
 // or ValidateContentType refuses what the caller builds from it.
 func SafeFileName(value string) string {
 	var b strings.Builder
 	dashed := false
 	for _, r := range value {
-		if !notAllowedInSegment(r) {
+		if !notNameCharacter(r) {
 			b.WriteRune(r)
 			dashed = false
 		} else if !dashed {

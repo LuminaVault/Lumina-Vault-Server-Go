@@ -210,6 +210,9 @@ type Plan struct {
 	local  string // L: the local tip the plan was made from
 	remote string // R: the fetched tip
 	stamp  time.Time
+	// rehold is a plan whose remote tip the local history already has: it
+	// only takes paths off the held list (HeldRules), and merges nothing.
+	rehold bool
 	ops    []op
 	// held is every path of R's tree that stays in git only, and local git-only
 	// entries the remote never had (carry), which a merge keeps.
@@ -262,10 +265,22 @@ func (p *Pull) Plan(ctx context.Context, in PullInput) (*Plan, error) {
 	if remote == "" {
 		return nil, nil // no such branch yet: the first push creates it
 	}
+	rehold := false
 	if local != "" {
 		// Step 3 (and D12): the remote tip is already in the local history.
-		if merged, err := repo.IsAncestor(remote, local); err != nil || merged {
+		// There is nothing to merge then, but a held list from before a
+		// change of rule is still gone through (Report.Stale): the plan
+		// below finds the held paths the vault can hold now, with the
+		// remote tree as its own base, so nothing else is an operation.
+		merged, err := repo.IsAncestor(remote, local)
+		if err != nil {
 			return nil, err
+		}
+		if merged {
+			if !conn.Report.Stale() {
+				return nil, nil
+			}
+			rehold = true
 		}
 	}
 	base := ""
@@ -323,7 +338,7 @@ func (p *Pull) Plan(ctx context.Context, in PullInput) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	plan := &Plan{conn: conn, local: local, remote: remote, stamp: stamp, written: map[string]bool{}}
+	plan := &Plan{conn: conn, local: local, remote: remote, stamp: stamp, rehold: rehold, written: map[string]bool{}}
 	classify := func(e vaultgit.TreeEntry) HeldReason { return Classify(e.Path, e.Mode, e.Size, maxSize) }
 	// has is the rule for an entry the vault already has as a file: its name
 	// is not measured again.
@@ -1144,9 +1159,13 @@ func (p *Pull) Finish(ctx context.Context, in PullInput, plan *Plan) error {
 	if err := p.current(ctx, plan); err != nil {
 		return err
 	}
-	// Another replica finished the same pull while this one applied.
-	if merged, err := repo.Contains(plan.remote); err != nil || merged {
-		return err
+	// Another replica finished the same pull while this one applied. (A
+	// rehold's tip is merged from the start; done twice it writes the same
+	// list and the same report.)
+	if !plan.rehold {
+		if merged, err := repo.Contains(plan.remote); err != nil || merged {
+			return err
+		}
 	}
 	head, err := repo.Head()
 	if err != nil {
@@ -1188,7 +1207,7 @@ func (p *Pull) Finish(ctx context.Context, in PullInput, plan *Plan) error {
 	if err := repo.SetHeld(paths); err != nil {
 		return err
 	}
-	if plan.ignore != "" {
+	if plan.ignore != "" && !plan.rehold {
 		data, err := repo.BlobByID(plan.ignore)
 		if err != nil {
 			return err
@@ -1200,12 +1219,14 @@ func (p *Pull) Finish(ctx context.Context, in PullInput, plan *Plan) error {
 	// Which commits come from the remote is written down before they join
 	// the branch: history believes a commit's actor only when the commit is
 	// this server's (vaultgit.MarkForeign).
-	if err := repo.MarkForeign(plan.remote, head); err != nil {
-		return err
+	if !plan.rehold {
+		if err := repo.MarkForeign(plan.remote, head); err != nil {
+			return err
+		}
 	}
 	// Step 9: move the ref, without touching a file.
 	forward := head == ""
-	if !forward {
+	if !forward && !plan.rehold {
 		if forward, err = repo.IsAncestor(head, plan.remote); err != nil {
 			return err
 		}
@@ -1216,13 +1237,22 @@ func (p *Pull) Finish(ctx context.Context, in PullInput, plan *Plan) error {
 	plan.mu.Unlock()
 	sort.Slice(conflicts, func(i, j int) bool { return conflicts[i].Path < conflicts[j].Path })
 	sort.Strings(kept)
-	if forward {
+	switch {
+	case plan.rehold:
+		// The tip is in the history already, and the files that left the held
+		// list are the bytes HEAD's tree has for them: no ref moves. What the
+		// last pull reported is still true.
+		conflicts = append(append([]Conflict{}, conn.Report.Conflicts...), conflicts...)
+		kept = append(append([]string{}, conn.Report.Kept...), kept...)
+		sort.SliceStable(conflicts, func(i, j int) bool { return conflicts[i].Path < conflicts[j].Path })
+		sort.Strings(kept)
+	case forward:
 		// Nothing local to keep: HEAD becomes the remote commit itself. No
 		// commit is made, so there is nothing to push back (D12).
 		if err := repo.FastForward(plan.remote); err != nil {
 			return err
 		}
-	} else {
+	default:
 		msg := vaultgit.Message{
 			Reason: "pull", Source: "github",
 			Summary: fmt.Sprintf("pull: merge %s from GitHub (%d conflicts)", conn.Branch, len(conflicts)),
@@ -1234,7 +1264,7 @@ func (p *Pull) Finish(ctx context.Context, in PullInput, plan *Plan) error {
 	// Whatever raw/ has beyond the new HEAD (a conflict copy after a
 	// fast-forward, the managed .gitignore block) is for the committer.
 	vaultgit.Touch(vaultID, "pull", "", "github")
-	report := Report{HeldCount: len(held)}
+	report := Report{HeldCount: len(held), Rules: HeldRules}
 	report.Conflicts = conflicts[:min(len(conflicts), reportSample)]
 	report.Held = held[:min(len(held), reportSample)]
 	report.Kept = kept[:min(len(kept), reportSample)]

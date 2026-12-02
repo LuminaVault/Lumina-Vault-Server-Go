@@ -484,14 +484,18 @@ func TestVaultRoutes(t *testing.T) {
 		require.Empty(t, over.headers.Get("Content-Type"))
 	})
 
-	// Hummingbird's router never decodes (brief open item): the raw catch-all, not Echo's.
-	t.Run("a catch-all path keeps its percent escapes", func(t *testing.T) {
+	// Hummingbird's router never decoded, and Swift refused the "%". Go decodes
+	// each segment once (paths_http_test.go); catchAll itself is still raw.
+	t.Run("a catch-all path is decoded once", func(t *testing.T) {
 		u := v.user("trial")
 		path := v.upload(u, "café.md", "cafe")
 		require.Equal(t, "inbox/café.md", path)
 		escaped := v.do(u, http.MethodGet, "/v1/vault/files/inbox/caf%C3%A9.md", nil, nil)
-		require.Equal(t, http.StatusBadRequest, escaped.code, string(escaped.body))
-		require.Contains(t, string(escaped.body), "illegal characters")
+		require.Equal(t, http.StatusOK, escaped.code, string(escaped.body))
+		require.Equal(t, "cafe", string(escaped.body))
+		twice := v.do(u, http.MethodGet, "/v1/vault/files/inbox/caf%25C3%25A9.md", nil, nil)
+		require.Equal(t, http.StatusBadRequest, twice.code, string(twice.body))
+		require.Contains(t, string(twice.body), "illegal characters")
 		require.Equal(t, "inbox/a%20b.md", catchAll(contextFor("/v1/vault/files/inbox//a%20b.md/?x=1")))
 	})
 	t.Run("a path called move is 404 for GET and DELETE, with no auth", func(t *testing.T) {

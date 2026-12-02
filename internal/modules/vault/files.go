@@ -132,6 +132,11 @@ func (m *Module) upload(c *echo.Context) error {
 	if rawPath == "" {
 		return wire.NewError(http.StatusBadRequest, "missing required query parameter `path`")
 	}
+	if _, err := vaultfiles.CleanPath(rawPath); err != nil {
+		return err
+	}
+	// The name as sent: PathFor puts it in NFC, unless a file stored before
+	// that rule is at these exact bytes.
 	safe, err := vaultfiles.SanitizePath(rawPath)
 	if err != nil {
 		return err
@@ -142,7 +147,7 @@ func (m *Module) upload(c *echo.Context) error {
 	}
 	// The client's prefix is ignored: the Space decides the folder, unfiled is
 	// inbox, and only the basename is kept.
-	safe, err = vaultfiles.SanitizePath(folder + "/" + vaultfiles.LastPathComponent(safe))
+	safe, err = m.files.PathFor(ctx, tenant, folder+"/"+vaultfiles.LastPathComponent(safe))
 	if err != nil {
 		return err
 	}
@@ -364,32 +369,33 @@ func (m *Module) delete(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := m.files.Delete(c.Request().Context(), a.VaultID, actor, raw); err != nil {
+	path, err := catchAllPath(raw)
+	if err != nil {
+		return err
+	}
+	if err := m.files.Delete(c.Request().Context(), a.VaultID, actor, path); err != nil {
 		return err
 	}
 	m.analytics.Capture("vault_file_deleted", ids.Upper(actor), nil)
 	return c.NoContent(http.StatusNoContent)
 }
 
-// rowAtCatchAll is the start of read and delete: the raw catch-all, sanitized,
-// and the tenant's row at that path.
+// rowAtCatchAll is the start of read and replace: the catch-all, decoded and
+// cleaned, and the tenant's row at that path.
 func (m *Module) rowAtCatchAll(c *echo.Context, a vaultaccess.Access) (*vaultfiles.VaultFile, string, error) {
 	raw := catchAll(c)
 	if raw == "" {
 		return nil, "", errMissingPath
 	}
-	safe, err := vaultfiles.SanitizePath(raw)
+	path, err := catchAllPath(raw)
 	if err != nil {
 		return nil, "", err
 	}
-	row, err := m.store.FindByPath(c.Request().Context(), a.VaultID, safe)
+	row, err := m.files.Find(c.Request().Context(), a.VaultID, path)
 	if err != nil {
 		return nil, "", err
 	}
-	if row == nil {
-		return nil, "", errFileNotFound
-	}
-	return row, safe, nil
+	return row, row.Path, nil
 }
 
 // move is VaultController.move.

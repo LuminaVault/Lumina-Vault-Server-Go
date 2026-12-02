@@ -96,6 +96,7 @@ func newFiles(store *vaultfiles.Store, memories *memorystore.Repository, paths v
 type WriteInput struct {
 	Vault, Actor uuid.UUID
 	// Path must already be what SanitizePath returns; anything else is a 400.
+	// A path that comes from a client goes through PathFor first.
 	Path string
 	// Data may be empty: the HTTP handlers refuse an empty body themselves.
 	Data []byte
@@ -362,9 +363,36 @@ func (f *Files) writeNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, s
 	return created.ID, nil
 }
 
+// PathFor is the vault path a client means by raw: vaultfiles.CleanPath, so
+// validated and in Unicode NFC. One exception keeps files stored before the
+// NFC rule reachable: when no file is at the NFC path and one is at raw's
+// exact bytes, that older path is the answer. So a name is never stored in a
+// second form beside the first, whichever form a device sends.
+func (f *Files) PathFor(ctx context.Context, vault uuid.UUID, raw string) (string, error) {
+	clean, err := vaultfiles.CleanPath(raw)
+	if err != nil {
+		return "", err
+	}
+	exact, err := vaultfiles.SanitizePath(raw)
+	if err != nil || exact == clean {
+		return clean, err
+	}
+	if row, err := f.store.FindByPath(ctx, vault, clean); err != nil || row != nil {
+		return clean, err
+	}
+	row, err := f.store.FindByPath(ctx, vault, exact)
+	if err != nil {
+		return "", err
+	}
+	if row != nil {
+		return exact, nil
+	}
+	return clean, nil
+}
+
 // Find returns the row of the file at path, or the route's 404.
 func (f *Files) Find(ctx context.Context, vault uuid.UUID, path string) (*vaultfiles.VaultFile, error) {
-	safe, err := vaultfiles.SanitizePath(path)
+	safe, err := f.PathFor(ctx, vault, path)
 	if err != nil {
 		return nil, err
 	}
@@ -391,11 +419,11 @@ func (f *Files) Move(ctx context.Context, vault uuid.UUID, path, newPath string)
 // check and the move hold the path locks of both paths, the ones every save
 // takes, so no save of either path lands in between.
 func (f *Files) MoveIfMatch(ctx context.Context, vault uuid.UUID, path, newPath, ifMatch string) (*vaultfiles.VaultFile, error) {
-	from, err := vaultfiles.SanitizePath(path)
+	from, err := f.PathFor(ctx, vault, path)
 	if err != nil {
 		return nil, err
 	}
-	to, err := vaultfiles.SanitizePath(newPath)
+	to, err := f.PathFor(ctx, vault, newPath)
 	if err != nil {
 		return nil, err
 	}
@@ -443,7 +471,7 @@ func (f *Files) Delete(ctx context.Context, vault, actor uuid.UUID, path string)
 // listed sha256 values, else ErrPreconditionFailed. The check and the delete
 // hold the path's lock.
 func (f *Files) DeleteIfMatch(ctx context.Context, vault, actor uuid.UUID, path, ifMatch string) error {
-	safe, err := vaultfiles.SanitizePath(path)
+	safe, err := f.PathFor(ctx, vault, path)
 	if err != nil {
 		return err
 	}

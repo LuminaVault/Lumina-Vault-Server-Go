@@ -235,12 +235,22 @@ func parseISODate(raw string) *time.Time {
 // catchAll is `ctx.parameters.getCatchAll().joined(separator: "/")`: raw, with
 // empty segments gone. Echo's "*" can't stand in for it, because Echo hands over a
 // decoded value whenever the decoded path re-encodes to the original.
+// catchAllPath decodes it.
 func catchAll(c *echo.Context) string {
 	segments := wire.PathSegments(c.Request())
 	if len(segments) <= filesPrefix {
 		return ""
 	}
 	return strings.Join(segments[filesPrefix:], "/")
+}
+
+// catchAllPath is the path a raw catch-all names: each segment percent-decoded
+// once (vaultfiles.DecodeCatchAll), so "inbox/caf%C3%A9.md" and
+// "inbox/My%20Note.md" reach the files upload stored. Go-only: Swift passed the
+// raw text on and refused its "%". The result is not validated yet; Files.PathFor
+// and the Files methods do that.
+func catchAllPath(raw string) (string, error) {
+	return vaultfiles.DecodeCatchAll(strings.Split(raw, "/"))
 }
 
 // parseVaultFileID reads the raw last segment, for the same reason as catchAll.

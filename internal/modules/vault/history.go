@@ -30,13 +30,14 @@ const (
 
 var errNoVersion = wire.NewError(http.StatusNotFound, "no such version of that file")
 
-// historyFilePath is the sanitized `path` query parameter.
-func historyFilePath(c *echo.Context) (string, error) {
+// queryPath is the `path` query parameter as the vault path it names
+// (Files.PathFor).
+func (m *Module) queryPath(c *echo.Context, vault uuid.UUID) (string, error) {
 	raw := wire.Query(c, "path")
 	if raw == "" {
 		return "", wire.NewError(http.StatusBadRequest, "missing required query parameter `path`")
 	}
-	return vaultfiles.SanitizePath(raw)
+	return m.files.PathFor(c.Request().Context(), vault, raw)
 }
 
 func (m *Module) history(c *echo.Context) error {
@@ -44,7 +45,7 @@ func (m *Module) history(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	path, err := historyFilePath(c)
+	path, err := m.queryPath(c, a.VaultID)
 	if err != nil {
 		return err
 	}
@@ -121,7 +122,7 @@ func (m *Module) version(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	path, err := historyFilePath(c)
+	path, err := m.queryPath(c, a.VaultID)
 	if err != nil {
 		return err
 	}
@@ -151,7 +152,7 @@ func (m *Module) restoreVersion(c *echo.Context) error {
 	}
 	tenant := a.VaultID
 	ctx := c.Request().Context()
-	path, err := historyFilePath(c)
+	path, err := m.queryPath(c, a.VaultID)
 	if err != nil {
 		return err
 	}

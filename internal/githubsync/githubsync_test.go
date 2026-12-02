@@ -234,7 +234,7 @@ func TestClassify(t *testing.T) {
 		{"a/.git/config.md", "100644", 10, githubsync.HeldHidden},
 		{"README", "100644", 10, githubsync.HeldUnsupported},
 		{"diagram.canvas", "100644", 10, githubsync.HeldUnsupported},
-		{"My Note.md", "100644", 10, githubsync.HeldBadName},
+		{"My+Note.md", "100644", 10, githubsync.HeldBadName},
 		{"link.md", "120000", 10, githubsync.HeldNotAFile},
 		{"vendor/lib", "160000", 0, githubsync.HeldNotAFile},
 	} {
@@ -261,7 +261,7 @@ func TestSummarize(t *testing.T) {
 		{Path: "inbox/new.md", Mode: "100644", Type: "blob", SHA: githubsync.BlobID([]byte("n")), Size: 1},
 		{Path: "img/a.png", Mode: "100644", Type: "blob", SHA: "x", Size: 100},
 		{Path: ".obsidian/app.json", Mode: "100644", Type: "blob", SHA: "y", Size: 20},
-		{Path: "My Note.md", Mode: "100644", Type: "blob", SHA: "z", Size: 3},
+		{Path: "My+Note.md", Mode: "100644", Type: "blob", SHA: "z", Size: 3},
 	}
 	s, err := githubsync.Summarize(context.Background(), entries, root, 5<<20)
 	require.NoError(t, err)
@@ -343,4 +343,41 @@ func TestIsDev(t *testing.T) {
 	} {
 		require.Equal(t, want, githubsync.IsDev(config.Config{LVEnvironment: env}), env)
 	}
+}
+
+// Names with spaces and accents, as "allow spaces in vault paths" lets them
+// in: Classify agrees with the vault's own rule, an NFD name stays on GitHub
+// (the vault would store it as NFC, a second file on the next push), and the
+// limit on a name is in bytes, so a conflict copy and the hidden file a write
+// goes through still fit a 255-byte file name.
+func TestClassifySpacedAndUnicodeNames(t *testing.T) {
+	const limit = 5 << 20
+	for path, want := range map[string]githubsync.HeldReason{
+		"My Note.md":                  githubsync.Materialized,
+		"My Folder/Sub Folder/a b.md": githubsync.Materialized,
+		"caf\u00e9 au lait.md":        githubsync.Materialized,
+		"日本/東京 メモ.md":                 githubsync.Materialized,
+		"cafe\u0301.md":               githubsync.HeldBadName, // NFD
+		"cafe\u0301/a.md":             githubsync.HeldBadName,
+		" lead.md":                    githubsync.HeldBadName,
+		"trail /a.md":                 githubsync.HeldBadName,
+		"a/ /b.md":                    githubsync.HeldBadName,
+		"tab\tname.md":                githubsync.HeldBadName,
+		"nbsp\u00a0name.md":           githubsync.HeldBadName,
+		"My Note.canvas":              githubsync.HeldUnsupported,
+		".My Note.md":                 githubsync.HeldHidden,
+	} {
+		require.Equal(t, want, githubsync.Classify(path, "100644", 10, limit), "%+q", path)
+	}
+
+	// "é " is three bytes: 64 of them, "éxx" and ".md" are 199.
+	fits := strings.Repeat("\u00e9 ", 64) + "\u00e9xx.md"
+	require.Len(t, fits, githubsync.MaxSegmentBytes)
+	require.Equal(t, githubsync.Materialized, githubsync.Classify(fits, "100644", 10, limit))
+	require.Equal(t, githubsync.Materialized, githubsync.Classify("a folder/"+fits, "100644", 10, limit))
+	require.Equal(t, githubsync.HeldBadName, githubsync.Classify("y"+fits, "100644", 10, limit))
+	copyName := githubsync.ConflictName(fits, time.Date(2026, 11, 26, 15, 4, 5, 0, time.UTC), 50)
+	require.Equal(t, strings.TrimSuffix(fits, ".md")+".conflict-20261126-150405-50.md", copyName)
+	const hidden = len(".") + len(".tmp-12345678") + len(".aux-12345678") // what a write adds around its target's name
+	require.LessOrEqual(t, len(copyName)+hidden, 255)
 }

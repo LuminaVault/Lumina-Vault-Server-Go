@@ -887,7 +887,7 @@ type VaultListParams struct {
 
 // VaultUploadParams defines parameters for VaultUpload.
 type VaultUploadParams struct {
-	// Path Tenant-relative file path (e.g. `notes/today.md`).
+	// Path Tenant-relative file path (e.g. `notes/today.md` or `My Note.md`), under the vault path rules above. Only its last segment is kept: the Space decides the folder. Encode a space as `%20`, not `+`.
 	Path string `form:"path" json:"path"`
 
 	// SpaceId Optional Space association (HER-CaptureTab). Must belong to the

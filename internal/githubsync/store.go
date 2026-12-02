@@ -45,10 +45,17 @@ type Report struct {
 	Conflicts []Conflict `json:"conflicts,omitempty"`
 	HeldCount int        `json:"heldCount,omitempty"`
 	Held      []Held     `json:"held,omitempty"`
+	// Rules is the HeldRules version the held list was made under. A report
+	// from before the field has none: version 0.
+	Rules int `json:"rules,omitempty"`
 	// Kept are files GitHub deleted or renamed that the vault kept, because
 	// they have no row to trash or move (D7). They go back to GitHub.
 	Kept []string `json:"kept,omitempty"`
 }
+
+// Stale reports a held list made under an older rule than this server's:
+// some of what it holds may be a vault file now, and only a pull finds out.
+func (r Report) Stale() bool { return r.HeldCount > 0 && r.Rules < HeldRules }
 
 // Connection is one github_sync_connections row.
 type Connection struct {

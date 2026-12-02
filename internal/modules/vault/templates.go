@@ -238,7 +238,7 @@ func (m *Module) noteFromTemplate(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	tplPath, err := vaultfiles.SanitizePath(templatesSpace.slug + "/" + vaultfiles.LastPathComponent(body.Template))
+	tplPath, err := m.files.PathFor(ctx, tenant, templatesSpace.slug+"/"+vaultfiles.LastPathComponent(body.Template))
 	if err != nil {
 		return err
 	}
@@ -261,7 +261,7 @@ func (m *Module) noteFromTemplate(c *echo.Context) error {
 	if spaceID != nil {
 		spaceName = m.spaceName(ctx, tenant, *spaceID)
 	}
-	path, err := vaultfiles.SanitizePath(folder + "/" + noteFileName(title) + ".md")
+	path, err := vaultfiles.CleanPath(folder + "/" + noteFileName(title) + ".md")
 	if err != nil {
 		return err
 	}

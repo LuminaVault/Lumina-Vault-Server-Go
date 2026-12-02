@@ -123,7 +123,8 @@ func TestSanitizePathRejects(t *testing.T) {
 		{"fraction slash", "a\u2044b.md", chars},
 		{"one dot leader", "\u2024\u2024/x.md", chars},
 		{"tilde", "~/x.md", chars},
-		{"space", "a b.md", chars},
+		{"space at the end of a folder", "a /b.md", chars}, // a space inside a name is legal (clean_test.go)
+		{"space before a name", "a/ b.md", chars},
 		{"newline inside", "a\nb.md", chars},
 		{"colon", "a:b.md", chars},
 		{"invalid UTF-8", "a\xff.md", chars},
