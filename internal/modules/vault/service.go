@@ -379,16 +379,28 @@ func (f *Files) writeNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, s
 // file. So a request acts on the file whose bytes it named when that file
 // exists, and a name is never stored in a second form beside the first.
 func (f *Files) PathFor(ctx context.Context, vault uuid.UUID, raw string) (string, error) {
+	s, err := f.spell(ctx, vault, raw)
+	return s.path, err
+}
+
+// spelling is what PathFor finds for a raw path: the path it answers, the
+// raw path as sent (exact) and in NFC (clean), and whether a row matched.
+type spelling struct {
+	path, exact, clean string
+	found              bool
+}
+
+func (f *Files) spell(ctx context.Context, vault uuid.UUID, raw string) (spelling, error) {
 	clean, err := vaultfiles.CleanPath(raw)
 	if err != nil {
-		return "", err
+		return spelling{}, err
 	}
 	exact, err := vaultfiles.SanitizePath(raw)
 	if err != nil {
-		return "", err
+		return spelling{}, err
 	}
-	path, _, err := f.store.Spelling(ctx, vault, exact, clean)
-	return path, err
+	path, found, err := f.store.Spelling(ctx, vault, exact, clean)
+	return spelling{path: path, exact: exact, clean: clean, found: found}, err
 }
 
 // Find returns the row of the file at path, or the route's 404.

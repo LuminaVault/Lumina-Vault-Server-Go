@@ -44,20 +44,26 @@ func (m *Module) queryPath(c *echo.Context, vault uuid.UUID) (string, error) {
 var errMissingPathQuery = wire.NewError(http.StatusBadRequest, "missing required query parameter `path`")
 
 // historyPaths is the `path` query parameter as the vault path it names
-// (Files.PathFor), first, then the other spellings the file's history may be
-// under in git: the bytes sent, and the NFD form a file stored before the NFC
-// rule most likely has. PathFor only finds such a file while it has a row, so
-// a deleted one is answered from git under its own spelling.
+// (Files.PathFor), first. When no file has a row under any spelling of the
+// name, the other spellings its history may be under in git follow: the
+// bytes sent, the NFC spelling, and the NFD form a file stored before the NFC
+// rule most likely has. So a deleted NFD file is answered from git under its
+// own spelling, while a live file's history is never read from another
+// file's (both spellings can be stored side by side).
 func (m *Module) historyPaths(c *echo.Context, vault uuid.UUID) ([]string, error) {
-	path, err := m.queryPath(c, vault)
+	raw := wire.Query(c, "path")
+	if raw == "" {
+		return nil, errMissingPathQuery
+	}
+	s, err := m.files.spell(c.Request().Context(), vault, raw)
 	if err != nil {
 		return nil, err
 	}
-	raw := wire.Query(c, "path")
-	exact, _ := vaultfiles.SanitizePath(raw) // PathFor validated both forms
-	clean, _ := vaultfiles.CleanPath(raw)
-	out := []string{path}
-	for _, p := range []string{exact, clean, vaultfiles.NFDPath(clean)} {
+	out := []string{s.path}
+	if s.found {
+		return out, nil
+	}
+	for _, p := range []string{s.exact, s.clean, vaultfiles.NFDPath(s.clean)} {
 		if !slices.Contains(out, p) {
 			out = append(out, p)
 		}

@@ -114,6 +114,26 @@ func TestEachSpellingReachesItsOwnFile(t *testing.T) {
 		require.ElementsMatch(t, []string{"inbox/from-nfd.md", "inbox/from-nfc.md"}, v.paths(u))
 	})
 
+	t.Run("history stays with its own file", func(t *testing.T) {
+		u := v.user("free")
+		v.storedBeforeTheRule(u, nfc, "nfc")
+		onlyNFC := v.commit(u, "upload")
+		v.storedBeforeTheRule(u, nfd, "nfd")
+		both := v.commit(u, "upload")
+		version := func(sha, name string) response {
+			return v.do(u, http.MethodGet, "/v1/vault/versions/"+sha+"?path="+query("inbox/"+name), nil, nil)
+		}
+		require.Equal(t, "nfd", string(version(both, cafeNFD).body))
+		require.Equal(t, "nfc", string(version(both, cafeNFC).body))
+		require.Equal(t, "nfc", string(version(onlyNFC, cafeNFC).body))
+		require.Equal(t, http.StatusNotFound, version(onlyNFC, cafeNFD).code, "never the other file's version")
+		h := v.do(u, http.MethodGet, "/v1/vault/history?path="+query(nfd), nil, nil)
+		var history VaultHistoryResponse
+		require.NoError(t, json.Unmarshal(h.body, &history))
+		require.Len(t, history.Versions, 1)
+		require.Equal(t, both, history.Versions[0].Sha)
+	})
+
 	t.Run("a move onto either spelling is a taken name", func(t *testing.T) {
 		u := twins()
 		v.storedBeforeTheRule(u, "inbox/other.md", "other")
