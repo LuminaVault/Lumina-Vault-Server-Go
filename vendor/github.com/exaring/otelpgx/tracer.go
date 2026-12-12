@@ -26,6 +26,10 @@ const (
 	meterName  = "github.com/exaring/otelpgx"
 )
 
+// connectionAttributesKey is the key of the connection attributes in the
+// custom data of a connection.
+const connectionAttributesKey = "github.com/exaring/otelpgx.connectionAttributes"
+
 const (
 	sqlOperationUnknown = "UNKNOWN"
 )
@@ -55,6 +59,10 @@ const (
 	DBClientOperationErrorsKey = attribute.Key("db.client.operation.errors")
 )
 
+// spanKindClient is built once because boxing the span kind into an option
+// allocates.
+var spanKindClient = trace.WithSpanKind(trace.SpanKindClient)
+
 type startTimeCtxKey struct{}
 
 // metricOperationNameCtxKey threads WithMetricOperationName's computed value
@@ -75,12 +83,14 @@ type Tracer struct {
 	spanStartOptionsPool sync.Pool
 	attributeSlicePool   sync.Pool
 	metricAttrs          map[string]attribute.Set
+	metricRecordOptions  map[string][]metric.RecordOption
 
 	operationDuration dbconv.ClientOperationDuration
 	operationErrors   metric.Int64Counter
 
 	fullQuerySpanName       bool
 	spanNameCtxFunc         SpanNameCtxFunc
+	spanErrorFilter         func(error) bool
 	prefixQuerySpanName     bool
 	logSQLStatement         bool
 	logConnectionDetails    bool
@@ -99,6 +109,7 @@ type tracerConfig struct {
 
 	fullQuerySpanName       bool
 	spanNameCtxFunc         SpanNameCtxFunc
+	spanErrorFilter         func(error) bool
 	prefixQuerySpanName     bool
 	logSQLStatement         bool
 	logConnectionDetails    bool
@@ -151,6 +162,7 @@ func NewTracer(opts ...Option) *Tracer {
 		meterAttrs:              cfg.meterAttrs,
 		fullQuerySpanName:       cfg.fullQuerySpanName,
 		spanNameCtxFunc:         cfg.spanNameCtxFunc,
+		spanErrorFilter:         cfg.spanErrorFilter,
 		prefixQuerySpanName:     cfg.prefixQuerySpanName,
 		logSQLStatement:         cfg.logSQLStatement,
 		logConnectionDetails:    cfg.logConnectionDetails,
@@ -191,7 +203,6 @@ func (t *Tracer) createMetrics() {
 }
 
 func (t *Tracer) createAttributeSets() {
-	t.metricAttrs = make(map[string]attribute.Set)
 	operations := []string{
 		pgxOperationQuery,
 		pgxOperationCopy,
@@ -200,24 +211,29 @@ func (t *Tracer) createAttributeSets() {
 		pgxOperationPrepare,
 		pgxOperationAcquire,
 	}
+	t.metricAttrs = make(map[string]attribute.Set, len(operations))
+	t.metricRecordOptions = make(map[string][]metric.RecordOption, len(operations))
 	for _, op := range operations {
 		attrs := append(t.meterAttrs, PGXOperationTypeKey.String(op))
 		t.metricAttrs[op] = attribute.NewSet(attrs...)
+		t.metricRecordOptions[op] = []metric.RecordOption{metric.WithAttributeSet(t.metricAttrs[op])}
 	}
 }
 
-// recordSpanError handles all error handling to be applied on the provided span.
-// The provided error must be non-nil and not a sql.ErrNoRows error.
-// Otherwise, recordSpanError will be a no-op.
-func recordSpanError(span trace.Span, err error) {
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+func (t *Tracer) recordSpanError(span trace.Span, err error) {
+	if err == nil || errors.Is(err, sql.ErrNoRows) || !span.IsRecording() {
+		return
+	}
+	if t.spanErrorFilter != nil && !t.spanErrorFilter(err) {
+		return
+	}
 
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) {
-			span.SetAttributes(SQLStateKey.String(pgErr.Code))
-		}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		span.SetAttributes(SQLStateKey.String(pgErr.Code))
 	}
 }
 
@@ -238,9 +254,16 @@ func (t *Tracer) incrementOperationErrorCount(ctx context.Context, err error, pg
 // recordOperationDuration will compute and record the time since the start of
 // an operation. See incrementOperationErrorCount for the operationName parameter.
 func (t *Tracer) recordOperationDuration(ctx context.Context, pgxOperation, operationName string) {
-	if startTime, ok := ctx.Value(startTimeCtxKey{}).(time.Time); ok {
-		t.operationDuration.RecordSet(ctx, time.Since(startTime).Seconds(), t.attributeSetFor(pgxOperation, operationName))
+	startTime, ok := ctx.Value(startTimeCtxKey{}).(time.Time)
+	if !ok {
+		return
 	}
+	duration := float64(time.Since(startTime)) / float64(time.Second)
+	if operationName == "" {
+		t.operationDuration.Inst().Record(ctx, duration, t.metricRecordOptions[pgxOperation]...)
+		return
+	}
+	t.operationDuration.RecordSet(ctx, duration, t.attributeSetFor(pgxOperation, operationName))
 }
 
 // attributeSetFor returns the attribute.Set to record metrics against for a
@@ -262,19 +285,31 @@ func (t *Tracer) attributeSetFor(pgxOperation, operationName string) attribute.S
 	return attribute.NewSet(attrs...)
 }
 
-// connectionAttributesFromConfig returns a SpanStartOption that contains
-// attributes from the given connection config.
-func connectionAttributesFromConfig(config *pgx.ConnConfig) []attribute.KeyValue {
-	if config != nil {
-		return []attribute.KeyValue{
-			semconv.DBSystemNamePostgreSQL,
-			semconv.ServerAddress(config.Host),
-			semconv.ServerPort(int(config.Port)),
-			semconv.UserName(config.User),
-			semconv.DBNamespace(config.Database),
-		}
+// appendConnectionAttributes appends the attributes of the given connection
+// config to attrs.
+func appendConnectionAttributes(attrs []attribute.KeyValue, config *pgx.ConnConfig) []attribute.KeyValue {
+	if config == nil {
+		return attrs
 	}
-	return nil
+	return append(attrs,
+		semconv.ServerAddress(config.Host),
+		semconv.ServerPort(int(config.Port)),
+		semconv.UserName(config.User),
+		semconv.DBNamespace(config.Database),
+	)
+}
+
+// appendCachedConnectionAttributes appends the attributes of the config of conn
+// to attrs. The config of a connection never changes, so the attributes are
+// built on first use and kept in the custom data of the connection.
+func appendCachedConnectionAttributes(attrs []attribute.KeyValue, conn *pgx.Conn) []attribute.KeyValue {
+	data := conn.PgConn().CustomData()
+	connAttrs, ok := data[connectionAttributesKey].([]attribute.KeyValue)
+	if !ok {
+		connAttrs = appendConnectionAttributes(nil, conn.Config())
+		data[connectionAttributesKey] = connAttrs
+	}
+	return append(attrs, connAttrs...)
 }
 
 // TraceQueryStart is called at the beginning of Query, QueryRow, and Exec calls.
@@ -303,7 +338,7 @@ func (t *Tracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.T
 	attrs = append(attrs, t.tracerAttrs...)
 
 	if t.logConnectionDetails && conn != nil {
-		attrs = append(attrs, connectionAttributesFromConfig(conn.Config())...)
+		attrs = appendCachedConnectionAttributes(attrs, conn)
 	}
 
 	operationName := t.spanNameCtxFunc(ctx, data.SQL)
@@ -320,7 +355,7 @@ func (t *Tracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.T
 	}
 
 	opts = append(opts,
-		trace.WithSpanKind(trace.SpanKindClient),
+		spanKindClient,
 		trace.WithAttributes(attrs...),
 	)
 
@@ -362,7 +397,7 @@ func (t *Tracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQ
 		return
 	}
 
-	recordSpanError(span, data.Err)
+	t.recordSpanError(span, data.Err)
 
 	if data.Err == nil {
 		span.SetAttributes(RowsAffectedKey.Int64(data.CommandTag.RowsAffected()))
@@ -394,11 +429,11 @@ func (t *Tracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data pg
 	attrs = append(attrs, semconv.DBCollectionName(data.TableName.Sanitize()))
 
 	if t.logConnectionDetails && conn != nil {
-		attrs = append(attrs, connectionAttributesFromConfig(conn.Config())...)
+		attrs = appendCachedConnectionAttributes(attrs, conn)
 	}
 
 	opts = append(opts,
-		trace.WithSpanKind(trace.SpanKindClient),
+		spanKindClient,
 		trace.WithAttributes(attrs...),
 	)
 
@@ -421,7 +456,7 @@ func (t *Tracer) TraceCopyFromEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tra
 		span.SetAttributes(RowsAffectedKey.Int64(data.CommandTag.RowsAffected()))
 	}
 
-	recordSpanError(span, data.Err)
+	t.recordSpanError(span, data.Err)
 	span.End()
 }
 
@@ -453,11 +488,11 @@ func (t *Tracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data pgx.T
 	attrs = append(attrs, semconv.DBOperationBatchSize(size))
 
 	if t.logConnectionDetails && conn != nil {
-		attrs = append(attrs, connectionAttributesFromConfig(conn.Config())...)
+		attrs = appendCachedConnectionAttributes(attrs, conn)
 	}
 
 	opts = append(opts,
-		trace.WithSpanKind(trace.SpanKindClient),
+		spanKindClient,
 		trace.WithAttributes(attrs...),
 	)
 
@@ -492,7 +527,7 @@ func (t *Tracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pgx.T
 	attrs = append(attrs, t.tracerAttrs...)
 
 	if t.logConnectionDetails && conn != nil {
-		attrs = append(attrs, connectionAttributesFromConfig(conn.Config())...)
+		attrs = appendCachedConnectionAttributes(attrs, conn)
 	}
 
 	operationName := t.spanNameCtxFunc(ctx, data.SQL)
@@ -509,14 +544,14 @@ func (t *Tracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pgx.T
 	}
 
 	opts = append(opts,
-		trace.WithSpanKind(trace.SpanKindClient),
+		spanKindClient,
 		trace.WithAttributes(attrs...),
 	)
 
 	spanName := t.spanName(data.SQL, operationName, "batch query ")
 
 	_, span := t.tracer.Start(ctx, spanName, opts...)
-	recordSpanError(span, data.Err)
+	t.recordSpanError(span, data.Err)
 
 	span.End()
 }
@@ -535,7 +570,7 @@ func (t *Tracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceB
 		return
 	}
 
-	recordSpanError(span, data.Err)
+	t.recordSpanError(span, data.Err)
 	span.End()
 }
 
@@ -561,11 +596,11 @@ func (t *Tracer) TraceConnectStart(ctx context.Context, data pgx.TraceConnectSta
 	attrs = append(attrs, t.tracerAttrs...)
 
 	if t.logConnectionDetails && data.ConnConfig != nil {
-		attrs = append(attrs, connectionAttributesFromConfig(data.ConnConfig)...)
+		attrs = appendConnectionAttributes(attrs, data.ConnConfig)
 	}
 
 	opts = append(opts,
-		trace.WithSpanKind(trace.SpanKindClient),
+		spanKindClient,
 		trace.WithAttributes(attrs...),
 	)
 
@@ -584,7 +619,7 @@ func (t *Tracer) TraceConnectEnd(ctx context.Context, data pgx.TraceConnectEndDa
 		return
 	}
 
-	recordSpanError(span, data.Err)
+	t.recordSpanError(span, data.Err)
 	span.End()
 }
 
@@ -619,7 +654,7 @@ func (t *Tracer) TracePrepareStart(ctx context.Context, conn *pgx.Conn, data pgx
 	}
 
 	if t.logConnectionDetails && conn != nil {
-		attrs = append(attrs, connectionAttributesFromConfig(conn.Config())...)
+		attrs = appendCachedConnectionAttributes(attrs, conn)
 	}
 
 	operationName := t.spanNameCtxFunc(ctx, data.SQL)
@@ -630,7 +665,7 @@ func (t *Tracer) TracePrepareStart(ctx context.Context, conn *pgx.Conn, data pgx
 	}
 
 	opts = append(opts,
-		trace.WithSpanKind(trace.SpanKindClient),
+		spanKindClient,
 		trace.WithAttributes(attrs...),
 	)
 
@@ -652,7 +687,7 @@ func (t *Tracer) TracePrepareEnd(ctx context.Context, _ *pgx.Conn, data pgx.Trac
 		return
 	}
 
-	recordSpanError(span, data.Err)
+	t.recordSpanError(span, data.Err)
 	span.End()
 }
 
@@ -681,12 +716,12 @@ func (t *Tracer) TraceAcquireStart(ctx context.Context, pool *pgxpool.Pool, data
 
 	attrs = append(attrs, t.tracerAttrs...)
 
-	if t.logConnectionDetails && pool != nil && pool.Config() != nil && pool.Config().ConnConfig != nil {
-		attrs = append(attrs, connectionAttributesFromConfig(pool.Config().ConnConfig)...)
+	if t.logConnectionDetails && pool != nil {
+		attrs = appendConnectionAttributes(attrs, pool.Config().ConnConfig)
 	}
 
 	opts = append(opts,
-		trace.WithSpanKind(trace.SpanKindClient),
+		spanKindClient,
 		trace.WithAttributes(attrs...),
 	)
 
@@ -710,7 +745,7 @@ func (t *Tracer) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data pgxp
 		return
 	}
 
-	recordSpanError(span, data.Err)
+	t.recordSpanError(span, data.Err)
 	span.End()
 }
 
