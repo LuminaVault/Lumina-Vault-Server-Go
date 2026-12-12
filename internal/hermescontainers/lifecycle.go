@@ -149,6 +149,10 @@ func (l *Lifecycle) loadRow(ctx context.Context, tenant uuid.UUID) (*containerRo
 	return &r, nil
 }
 
+// errRowGone means the tenant's row was deleted between two reads. Deleting an
+// account cascades to it, and the lifecycle's lock does not cover that.
+var errRowGone = errors.New("hermes container row is gone")
+
 func (l *Lifecycle) touch(ctx context.Context, id uuid.UUID) error {
 	_, err := l.pool.Exec(ctx, `UPDATE hermes_tenant_containers SET last_used_at = $2 WHERE id = $1`, id, l.now())
 	return err
@@ -174,6 +178,9 @@ func (l *Lifecycle) ensureRunning(ctx context.Context, tenant uuid.UUID) (*Handl
 		h, err := l.Handle(ctx, tenant)
 		if err != nil {
 			return nil, err
+		}
+		if h == nil {
+			return nil, errRowGone
 		}
 		if up, err := l.Docker.IsRunning(ctx, row.containerName); err != nil || !up {
 			if err := l.dockerRun(ctx, row.containerName, row.port, h.APIServerKey, tenant); err != nil {
@@ -331,6 +338,9 @@ func (l *Lifecycle) recreate(ctx context.Context, row *containerRow, tenant uuid
 	h, err := l.Handle(ctx, tenant)
 	if err != nil {
 		return err
+	}
+	if h == nil {
+		return errRowGone
 	}
 	if err := l.dockerRun(ctx, row.containerName, row.port, h.APIServerKey, tenant); err != nil {
 		return err
