@@ -81,6 +81,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -456,7 +457,11 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 		HidePort:        true,
 		GracefulTimeout: 10 * time.Second,
 	}
-	slog.Info("listening", "address", sc.Address)
+	// gomaxprocs is what the runtime took from the container's CPU limit. The two
+	// variables are logged because either can override it.
+	procs := runtime.GOMAXPROCS(0) //nolint:forbidigo // 0 reads the value, it sets nothing
+	slog.Info("listening", "address", sc.Address,
+		"gomaxprocs", procs, "gomaxprocs_env", os.Getenv("GOMAXPROCS"), "godebug_env", os.Getenv("GODEBUG"))
 	if err := sc.Start(ctx, httpserver.Handler(cfg, e)); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
