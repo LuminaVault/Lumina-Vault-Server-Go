@@ -2561,3 +2561,12 @@ Deliberate changes from Swift, made after the archive (`docs/post-archive-backlo
   of the tenant", "sign-ins start families and rotation keeps them".
 - Register keeps answering 409 for a taken email or username (owner decision 2026-11-18): the enumeration is
   accepted, no change.
+
+### `/v1/router/dashboard` is served
+
+- Owner decision 2026-12-16. Swift answered 500 on every call (it decoded a numeric `SUM` into `Int64`), and Go kept
+  that behind `Options.FixDashboard`. The web router page could not load, and iOS hid its routing sections. The app now
+  sets the option.
+- Tests: `TestRouterDashboardIsServed` (`cmd/App`), `TestDashboardSumsThisMonthAndCarriesTheDefaultBudget`
+  (`internal/modules/llmrouter`). Parity: `llm-router/06-dashboard` drops its three dashboard
+  steps and `08-smoke` its one.
