@@ -55,7 +55,12 @@ func (r router) DELETE(p string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) e
 func (r router) HEAD(p string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) echo.RouteInfo {
 	return r.e.HEAD(p, h, m...)
 }
+
+func (r router) OPTIONS(p string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) echo.RouteInfo {
+	return r.e.OPTIONS(p, h, m...)
+}
 func (router) Streaming(string, string) {}
+func (router) PublicCORS(string)        {}
 
 var _ httpserver.Router = router{}
 

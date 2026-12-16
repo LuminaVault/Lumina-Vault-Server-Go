@@ -412,7 +412,7 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 		if syncMod != nil {
 			deps.Modules = append(deps.Modules, syncMod)
 		}
-		deps.Modules = append(deps.Modules, agent.mcpModule(deviceRPC))
+		deps.Modules = append(deps.Modules, agent.mcpModules(deviceRPC)...)
 		deps.Modules = append(deps.Modules, agent.routerModules()...)
 		deps.Modules = append(deps.Modules, agent.chatModules(links, enrichment, analytics)...)
 		skillsMod := agent.skillsModule(deviceRPC)

@@ -1,23 +1,30 @@
 package main
 
 import (
+	"log/slog"
 	"lumina/internal/apns"
 	"lumina/internal/chunkindex"
+	"lumina/internal/config"
 	"lumina/internal/connectedapps"
 	"lumina/internal/devicerpc"
 	"lumina/internal/devicetools"
 	"lumina/internal/httpserver"
 	"lumina/internal/modules/mcp"
+	"lumina/internal/modules/mcpoauth"
 	"lumina/internal/soul"
 	"lumina/internal/vaultaccess"
 	"lumina/internal/vaultfiles"
 	"lumina/internal/vaultindex"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // mcpModule is App+build's MCP block: /v1/mcp and /v1/me/agent-connections (5F).
 // Personal-data tools reach the phone through this process's device broker, so
-// mcp flips with /v1/ws (flip-blockers.md, the ws bundle).
-func (a *agent) mcpModule(broker *devicerpc.Broker) httpserver.Module {
+// mcp flips with /v1/ws (flip-blockers.md, the ws bundle). With
+// MCP_OAUTH_ENABLED the OAuth sign-in module comes with it.
+func (a *agent) mcpModules(broker *devicerpc.Broker) []httpserver.Module {
 	cfg := a.cfg
 	chunks := chunkindex.NewChunkRepository(a.pool)
 	links := chunkindex.NewLinkRepository(a.pool)
@@ -42,14 +49,49 @@ func (a *agent) mcpModule(broker *devicerpc.Broker) httpserver.Module {
 		Personal:   devicetools.New(a.pool, broker, devicerpc.NewQueue(a.pool, push)),
 		Soul:       soul.New(a.paths, cfg.HermesDataRoot),
 	})
-	return mcp.New(a.mcpOptions(mcp.Options{
+	opts := a.mcpOptions(mcp.Options{
 		Identify:      a.identify,
 		Limits:        a.limits,
 		VaultAccess:   vaultaccess.New(a.pool),
 		Connections:   mcp.NewConnections(a.pool),
 		Service:       a.mcp,
 		PublicBaseURL: base,
-	}))
+	})
+	oauth := mcpOAuthModule(cfg, a.pool, &opts)
+	if oauth == nil {
+		return []httpserver.Module{mcp.New(opts)}
+	}
+	return []httpserver.Module{mcp.New(opts), oauth}
+}
+
+// mcpOAuthModule builds OAuth sign-in for /v1/mcp (docs/mcp-oauth.md) and
+// switches it on in opts: the 401 challenge, and access tokens as agent keys.
+// It is nil, and opts untouched, unless MCP_OAUTH_ENABLED is "true"; on but
+// without a usable base URL, one warning is logged and the same nothing
+// happens, so a half-configured server never advertises a sign-in that cannot
+// finish.
+func mcpOAuthModule(cfg config.Config, pool *pgxpool.Pool, opts *mcp.Options) httpserver.Module {
+	if !strings.EqualFold(cfg.MCPOAuthEnabled, "true") {
+		return nil
+	}
+	log := slog.Default().With("label", "lv.mcp-oauth")
+	var apps []mcpoauth.App
+	if opts.ConnectedApps != nil {
+		for _, app := range connectedapps.NewRegistry(cfg).All() {
+			apps = append(apps, mcpoauth.App{ID: app.ID, Name: app.Name})
+		}
+	}
+	module, err := mcpoauth.New(mcpoauth.Options{
+		Pool: pool, Connections: opts.Connections, Limits: opts.Limits,
+		PublicBaseURL: opts.PublicBaseURL, WebAppURL: cfg.WebAppBaseURL, Apps: apps, Log: log,
+	})
+	if err != nil {
+		log.Warn("MCP OAuth sign-in is enabled but not configured; not mounting it", "reason", err.Error())
+		return nil
+	}
+	opts.Connections.AcceptOAuthTokens()
+	opts.ResourceMetadataURL = module.ResourceMetadataURL()
+	return module
 }
 
 var _ mcp.ConnectedApps = (*connectedapps.Service)(nil)

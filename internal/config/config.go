@@ -340,6 +340,13 @@ type Config struct {
 	ConnectedAppsAaruMCPURL   string `env:"CONNECTED_APPS_AARU_MCP_URL" envDefault:"https://api.aaruapp.com/v1/mcp"`
 	ConnectedAppsKhepriMCPURL string `env:"CONNECTED_APPS_KHEPRI_MCP_URL" envDefault:"https://www.kheprios.com/mcp"`
 	ConnectedAppsLociMCPURL   string `env:"CONNECTED_APPS_LOCI_MCP_URL" envDefault:"https://api.lociai.fyi/mcp"`
+	// MCPOAuthEnabled is Go only: OAuth sign-in for /v1/mcp (docs/mcp-oauth.md),
+	// dark by default. Read with strings.EqualFold(v, "true"). It needs
+	// MCP_PUBLIC_BASE_URL (the issuer) and WEB_APP_BASE_URL, the web app that
+	// serves the consent page at /oauth/consent. Off, no OAuth route is mounted
+	// and tokens it issued stop working.
+	MCPOAuthEnabled string `env:"MCP_OAUTH_ENABLED" envDefault:"false"`
+	WebAppBaseURL   string `env:"WEB_APP_BASE_URL"`
 	// VaultGitEnabled turns on per-tenant vault history (backlog E4,
 	// internal/vaultgit): the committer, VaultGitSweep and VaultGitGC.
 	VaultGitEnabled string `env:"VAULT_GIT_ENABLED" envDefault:"false"`
