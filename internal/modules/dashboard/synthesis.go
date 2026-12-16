@@ -157,7 +157,7 @@ type synthMemory struct {
 func (w *SynthesisWorker) loadMemories(ctx context.Context, tenant uuid.UUID, since time.Time) ([]synthMemory, error) {
 	rows, err := w.Pool.Query(ctx, `
 SELECT id, content FROM memories
-WHERE tenant_id = $1 AND created_at >= $2
+WHERE tenant_id = $1 AND created_at >= $2 AND `+notGenerated+`
 ORDER BY created_at DESC
 LIMIT $3`, tenant, since, w.MemorySample)
 	if err != nil {

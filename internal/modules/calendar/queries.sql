@@ -186,6 +186,7 @@ FROM memories
 WHERE tenant_id = sqlc.arg(tenant_id)
   AND embedding IS NOT NULL
   AND review_state <> 'rejected'
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 ORDER BY distance ASC
 LIMIT sqlc.arg(lim)::int;
 
@@ -230,6 +231,7 @@ JOIN memories m ON m.id = c.memory_id
 WHERE c.tenant_id = sqlc.arg(tenant_id)
   AND m.tenant_id = sqlc.arg(tenant_id)
   AND m.review_state <> 'rejected'
+  AND NOT (m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 ORDER BY f.rrf DESC, f.distance ASC NULLS LAST
 LIMIT sqlc.arg(lim)::int;
 

@@ -140,6 +140,7 @@ func (w *ThemesWorker) Process(ctx context.Context, job ThemesJob) {
 func (w *ThemesWorker) snippets(ctx context.Context, userID uuid.UUID, start, end time.Time) ([]string, error) {
 	rows, err := w.Pool.Query(ctx, `SELECT content FROM memories
 		WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3 AND review_state <> 'rejected'
+		  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 		ORDER BY (review_count + query_hit_count + access_count) DESC, created_at DESC
 		LIMIT $4`, userID, start, end, themesSnippets)
 	if err != nil {

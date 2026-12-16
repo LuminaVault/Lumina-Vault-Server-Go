@@ -129,6 +129,15 @@ func TestExtractionWorkerTickAgainstPostgres(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	// A brief the server wrote is never mined: the jobs below are the two memories'.
+	file := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO vault_files (id, tenant_id, path, content_type, size_bytes, sha256, created_at, updated_at)
+		VALUES ($1, $2, 'memos/2026-12-16/daily-brief.md', 'text/markdown', 1, 'x', now(), now())`, file, tenant)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO memories (id, tenant_id, content, origin_kind, source_vault_file_id, created_at, updated_at)
+		VALUES ($1, $2, 'Project Atlas needs a look today.', 'skill', $3, now() - interval '1 hour', now())`, uuid.New(), tenant, file)
+	require.NoError(t, err)
+
 	stub := &adjudicationStub{}
 	w := &ExtractionWorker{Pool: pool, Transport: stub, Model: "test-model"}
 	for range 2 {

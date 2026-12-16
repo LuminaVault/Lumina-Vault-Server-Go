@@ -201,6 +201,18 @@ func (v env) memoryOn(tenant uuid.UUID, day string) {
 	require.NoError(v.t, err)
 }
 
+// briefOn is the searchable memory of a daily brief saved that day.
+func (v env) briefOn(tenant uuid.UUID, day string) {
+	v.t.Helper()
+	ctx, file := context.Background(), uuid.New()
+	_, err := v.pool.Exec(ctx, `INSERT INTO vault_files (id, tenant_id, path, content_type, size_bytes, sha256, created_at, updated_at)
+		VALUES ($1, $2, $3, 'text/markdown', 1, 'x', now(), now())`, file, tenant, "memos/"+day+"/daily-brief.md")
+	require.NoError(v.t, err)
+	_, err = v.pool.Exec(ctx, `INSERT INTO memories (id, tenant_id, content, origin_kind, source_vault_file_id, created_at)
+		VALUES ($1, $2, 'brief', 'skill', $3, $4::timestamptz)`, uuid.New(), tenant, file, day+"T07:00:00Z")
+	require.NoError(v.t, err)
+}
+
 func (v env) conversationOn(tenant uuid.UUID, day string) {
 	v.t.Helper()
 	_, err := v.pool.Exec(context.Background(),
@@ -389,6 +401,14 @@ func testStreak(t *testing.T, v env) {
 		v.memoryOn(month, d)
 	}
 	require.Equal(t, 3, streak(month), "spans month boundaries")
+
+	// A brief the server saves every morning is not the user's activity.
+	briefs := v.freshUser()
+	v.memoryOn(briefs, "2026-06-05")
+	for _, d := range []string{"2026-06-05", "2026-06-06", "2026-06-07"} {
+		v.briefOn(briefs, d)
+	}
+	require.Equal(t, 1, streak(briefs))
 }
 
 func testSeededStats(t *testing.T, v env) {

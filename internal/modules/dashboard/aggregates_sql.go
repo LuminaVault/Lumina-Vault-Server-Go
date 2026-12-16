@@ -1,5 +1,10 @@
 package dashboard
 
+// notGenerated leaves out the memories of files the server wrote: briefs, job
+// results and memos (chunkindex.GeneratedNotes). They are searchable, but are not
+// something the user did, so they count as no capture and keep no streak.
+const notGenerated = `NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)`
+
 // The multi-table aggregates, close to verbatim from the Swift controllers. They
 // are raw SQL with pgx.NamedArgs because sqlc's analyzer rejects their nested
 // scopes. Every Date bind is cast to timestamptz, as PostgresNIO types it: with a
@@ -10,7 +15,7 @@ const (
 	sqlStreakDays = `WITH activity_days AS (
     SELECT DISTINCT (created_at AT TIME ZONE 'UTC')::date AS day
     FROM memories
-    WHERE tenant_id = @tenant_id
+    WHERE tenant_id = @tenant_id AND ` + notGenerated + `
     UNION
     SELECT DISTINCT (created_at AT TIME ZONE 'UTC')::date AS day
     FROM conversations
@@ -44,7 +49,7 @@ WHERE island_key = (SELECT island_key FROM latest)`
             LEFT(content, 120) AS title, NULL AS subtitle,
             created_at AS occurred_at
      FROM memories
-     WHERE tenant_id = @tenant_id AND created_at IS NOT NULL
+     WHERE tenant_id = @tenant_id AND created_at IS NOT NULL AND ` + notGenerated + `
      ORDER BY created_at DESC LIMIT @row_limit)
     UNION ALL
     (SELECT achievement_progress.id, 'achievement' AS kind,
@@ -66,7 +71,7 @@ LIMIT @row_limit`
 
 	sqlPeriodCounts = `SELECT
     COALESCE((SELECT COUNT(*)::int FROM memories
-              WHERE tenant_id = @tenant_id
+              WHERE tenant_id = @tenant_id AND ` + notGenerated + `
                 AND created_at >= @range_start::timestamptz
                 AND created_at < @range_end::timestamptz), 0)::int AS captures,
     COALESCE((SELECT COUNT(*)::int FROM skill_run_log
@@ -95,7 +100,7 @@ LIMIT @row_limit`
 	sqlPeriodSeries = `SELECT merged.bucket::timestamptz AS bucket, SUM(merged.value)::int AS value FROM (
     SELECT date_trunc(@trunc::text, created_at) AS bucket, COUNT(*)::int AS value
     FROM memories
-    WHERE tenant_id = @tenant_id
+    WHERE tenant_id = @tenant_id AND ` + notGenerated + `
       AND created_at >= @range_start::timestamptz
       AND created_at < @range_end::timestamptz
     GROUP BY 1
@@ -157,7 +162,7 @@ ORDER BY duration_ms DESC`
                  AND occurred_at >= @since::timestamptz), 0)::bigint AS tin,
        COALESCE((SELECT SUM(tokens_out) FROM router_executions WHERE vault_id = @vault_id
                  AND occurred_at >= @since::timestamptz), 0)::bigint AS tout,
-       COALESCE((SELECT COUNT(*) FROM memories WHERE tenant_id = @vault_id
+       COALESCE((SELECT COUNT(*) FROM memories WHERE tenant_id = @vault_id AND ` + notGenerated + `
                  AND created_at >= @since::timestamptz AND review_state != 'rejected'), 0)::bigint AS captures,
        COALESCE((SELECT COUNT(*) FROM analytics_events WHERE vault_id = @vault_id
                  AND event_name = 'memory_retrieved' AND occurred_at >= @since::timestamptz), 0)::bigint AS retrievals,
@@ -170,7 +175,7 @@ ORDER BY duration_ms DESC`
 ), memory_day AS (
     SELECT date_trunc('day', created_at) AS day, COUNT(*) AS captures
     FROM memories WHERE tenant_id = @vault_id AND created_at >= @since::timestamptz
-      AND review_state != 'rejected' GROUP BY 1
+      AND review_state != 'rejected' AND ` + notGenerated + ` GROUP BY 1
 ), retrieval_day AS (
     SELECT date_trunc('day', occurred_at) AS day, COUNT(*) AS retrievals
     FROM analytics_events WHERE vault_id = @vault_id
@@ -211,7 +216,7 @@ ORDER BY d.day LIMIT @row_limit`
        COALESCE(AVG((CASE WHEN COALESCE(cardinality(tags), 0) > 0 THEN 0.5 ELSE 0 END) +
                     (CASE WHEN space_id IS NOT NULL OR source_vault_file_id IS NOT NULL THEN 0.5 ELSE 0 END)), 0)::float8 AS organization,
        COALESCE(AVG(CASE WHEN review_state != 'pending' AND COALESCE(last_reviewed_at, last_accessed_at, created_at) >= @now::timestamptz - interval '30 days' THEN 1.0 ELSE 0 END), 0)::float8 AS review
-FROM memories WHERE tenant_id = @vault_id AND review_state != 'rejected'`
+FROM memories WHERE tenant_id = @vault_id AND review_state != 'rejected' AND ` + notGenerated
 
 	sqlModelReliability = `SELECT COUNT(*) AS requests, COUNT(*) FILTER (WHERE status != 'ok') AS failures,
        COALESCE(AVG(latency_ms), 0)::bigint AS latency

@@ -46,6 +46,7 @@ func (a *agent) skillsModule(broker *devicerpc.Broker) *skillsroute.Module {
 		Proactive: apns.NewProactiveDelivery(a.pool, push),
 		Device:    devicetools.New(a.pool, broker, devicerpc.NewQueue(a.pool, push)),
 		Google:    google,
+		Notes:     a.generatedNotes(),
 	}
 	if a.today != nil { // a nil *me.Module must not become a non-nil interface
 		runnerOpts.Brief = a.today
