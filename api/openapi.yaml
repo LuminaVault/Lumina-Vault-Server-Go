@@ -4810,6 +4810,101 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
 
+  /v1/oauth/requests/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        description: The `request` the consent page was opened with, unchanged. The cookie's path is case sensitive.
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Me]
+      operationId: mcpOAuthRequest
+      x-lv-module: mcpoauth
+      summary: What an app asks for, for the web app's consent page.
+      description: |
+        Only when MCP OAuth sign-in is on (`MCP_OAUTH_ENABLED`,
+        docs/mcp-oauth.md); otherwise these three routes are a 404 with an
+        empty body.
+
+        `GET /oauth/authorize` sends the browser to
+        `<web app>/oauth/consent?request=<id>` and sets the HttpOnly cookie
+        `lv_oauth` on this API's host, scoped to this request's path. Call
+        all three routes with credentials, or they answer 403
+        `oauth_request_wrong_browser`. The first account to open a request
+        is the only one that may answer it. A request lives 10 minutes and
+        is answered once.
+      security: [{ bearerJWT: [] }]
+      responses:
+        '200':
+          description: The request, still waiting for an answer.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpOAuthRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/McpOAuthRequestNotYours' }
+        '404': { $ref: '#/components/responses/McpOAuthRequestExpired' }
+
+  /v1/oauth/requests/{id}/approve:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        description: The `request` the consent page was opened with, unchanged. The cookie's path is case sensitive.
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Me]
+      operationId: mcpOAuthApprove
+      x-lv-module: mcpoauth
+      summary: Connect the app, with the grants the user chose.
+      description: |
+        The app becomes an agent connection, listed and revoked under
+        `/v1/me/agent-connections`. Every grant left out is off. Send the
+        browser to `redirectTo` at once: the code in it lasts one minute.
+      security: [{ bearerJWT: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/McpOAuthApproval' }
+      responses:
+        '200':
+          description: Where to send the browser.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpOAuthAnswer' }
+        '400':
+          description: "`name_too_long`, `invalid_access` or `invalid_connected_app`. The request is still open."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/McpOAuthRequestNotYours' }
+        '404': { $ref: '#/components/responses/McpOAuthRequestExpired' }
+
+  /v1/oauth/requests/{id}/deny:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        description: The `request` the consent page was opened with, unchanged. The cookie's path is case sensitive.
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Me]
+      operationId: mcpOAuthDeny
+      x-lv-module: mcpoauth
+      summary: Refuse the app.
+      security: [{ bearerJWT: [] }]
+      responses:
+        '200':
+          description: Where to send the browser.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpOAuthAnswer' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/McpOAuthRequestNotYours' }
+        '404': { $ref: '#/components/responses/McpOAuthRequestExpired' }
+
   /v1/me/connections:
     get:
       tags: [Me]
@@ -11396,6 +11491,16 @@ components:
       schema: { type: string }
 
   responses:
+    McpOAuthRequestNotYours:
+      description: "`oauth_request_wrong_browser` or `oauth_request_wrong_account`."
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    McpOAuthRequestExpired:
+      description: "`oauth_request_expired`: expired, answered already, or never existed."
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     GitHubSyncFailure:
       description: A GitHub sync error; `error.code` says which.
       content:
@@ -16403,6 +16508,42 @@ components:
       properties:
         allowPersonalData: { type: boolean }
         access: { $ref: '#/components/schemas/AgentConnectionAccess' }
+
+    McpOAuthRequest:
+      type: object
+      required: [id, clientName, redirectHost, expiresAt, connectedApps]
+      properties:
+        id: { type: string, format: uuid }
+        clientName:
+          type: string
+          description: The name the app gave itself. Anyone can claim any name, so show `redirectHost` with it.
+        redirectHost: { type: string, description: The host the answer is sent to., example: chatgpt.com }
+        expiresAt: { type: string, format: date-time }
+        connectedApps:
+          type: array
+          description: Apps that can be granted. Empty when connected apps are off.
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
+
+    McpOAuthApproval:
+      type: object
+      properties:
+        name: { type: string, maxLength: 60, description: The connection's name in Settings. Defaults to the app's. }
+        access: { $ref: '#/components/schemas/AgentConnectionAccess' }
+        allowPersonalData: { type: boolean, default: false }
+        connectedAppGrants:
+          type: array
+          items: { type: string }
+
+    McpOAuthAnswer:
+      type: object
+      required: [redirectTo]
+      properties:
+        redirectTo: { type: string, format: uri }
 
     AgentConnectionSetupDTO:
       type: object

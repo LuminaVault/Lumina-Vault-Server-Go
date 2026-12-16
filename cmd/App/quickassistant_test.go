@@ -34,7 +34,7 @@ func qaAgent(t *testing.T, enabled string) (*agent, *pgxpool.Pool) {
 		embeddings: embedding.Deterministic{}, memories: memorystore.New(pool, nil),
 		stack: llm.NewStack(llm.StackConfig{Getenv: func(string) string { return "" }, Pool: pool}),
 	}
-	a.mcpModule(nil)
+	a.mcpModules(nil)
 	return a, pool
 }
 

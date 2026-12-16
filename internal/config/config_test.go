@@ -63,6 +63,9 @@ func TestConfigEnvNamesComeFromSwiftKeys(t *testing.T) {
 		// Go-only: opens private ranges to the user-fetch SSRF guard for local stacks
 		// and parity's feeds stub (post-archive backlog 1.1; cmd/App/ssrf.go).
 		"USER_FETCH_ALLOW_PRIVATE": true,
+		// Go-only: OAuth sign-in for /v1/mcp ships dark (docs/mcp-oauth.md).
+		"MCP_OAUTH_ENABLED": true,
+		"WEB_APP_BASE_URL":  true,
 		// Go-only: vault history (backlog E4, internal/vaultgit).
 		"VAULT_GIT_ENABLED":        true,
 		"VAULT_PROPERTIES_ENABLED": true,

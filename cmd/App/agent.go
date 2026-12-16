@@ -84,7 +84,7 @@ type agent struct {
 	runs *hermesruns.Service
 	// mirrorWorker is HermesMirrorRefreshWorker, set by hermesMirrorModule().
 	mirrorWorker *hermesmirror.Worker
-	// mcp is /v1/mcp's tool service, set by mcpModule(); Quick Assistant's vault
+	// mcp is /v1/mcp's tool service, set by mcpModules(); Quick Assistant's vault
 	// tools run through the same instance (Decision 1).
 	mcp *mcp.Service
 	// connectedApps is the user's other first-party apps as tool sources, set

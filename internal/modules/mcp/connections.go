@@ -27,7 +27,10 @@ import (
 
 // Agent tokens (AgentConnectionService).
 const (
-	TokenPrefix      = "lv_"
+	TokenPrefix = "lv_"
+	// OAuthTokenPrefix starts an access token OAuth sign-in issued. It is an
+	// agent key like any other (it has TokenPrefix), never a session.
+	OAuthTokenPrefix = "lv_oat_"
 	PlaceholderToken = "PASTE_YOUR_KEY_HERE__create_one_below" //nolint:gosec // a placeholder shown in setup previews, not a credential
 	tokenBytes       = 32
 	displayPrefixLen = len(TokenPrefix) + 8
@@ -160,6 +163,8 @@ type Connections struct {
 	pool *pgxpool.Pool
 	// noGrants latches once the database turns out to lack connected_app_grants.
 	noGrants atomic.Bool
+	// oauth is whether OAuth access tokens are accepted.
+	oauth bool
 }
 
 // columns is the select list for this database's schema.
@@ -184,6 +189,49 @@ func (s *Connections) one(ctx context.Context, build func(cols string) string, a
 
 // NewConnections returns the service.
 func NewConnections(pool *pgxpool.Pool) *Connections { return &Connections{pool: pool} }
+
+// AcceptOAuthTokens makes the service resolve OAuth access tokens too. Call it
+// while wiring, before any request, and only when OAuth sign-in is on: without
+// it the OAuth tables are never read and those tokens are unknown keys.
+func (s *Connections) AcceptOAuthTokens() { s.oauth = true }
+
+// OAuthGrant is what a user approved for a client that signed in with OAuth.
+type OAuthGrant struct {
+	User               uuid.UUID
+	Name               string
+	ClientKind         string
+	Access             string
+	AllowPersonalData  bool
+	ConnectedAppGrants []string
+}
+
+// CreateOAuth writes the connection behind an OAuth sign-in, inside tx. The
+// row's own token_hash belongs to a key nobody was given: only the client's
+// access token (mcp_oauth_tokens) opens it.
+func (s *Connections) CreateOAuth(ctx context.Context, tx pgx.Tx, g OAuthGrant) (uuid.UUID, error) {
+	unused, err := newToken()
+	if err != nil {
+		return uuid.Nil, err
+	}
+	hash, id := hashToken(unused), uuid.New()
+	grants := append([]string{}, g.ConnectedAppGrants...)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO agent_connections (id, tenant_id, name, client_kind, token_hash, token_prefix, created_at, allow_personal_data, access, connected_app_grants)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, $8, $9)`,
+		id, g.User, g.Name, g.ClientKind, hash[:], OAuthTokenPrefix, g.AllowPersonalData, g.Access, grants); err != nil {
+		return uuid.Nil, fmt.Errorf("mcp: create oauth connection: %w", err)
+	}
+	return id, nil
+}
+
+// RevokeOAuth ends a connection inside tx, as Settings' revoke does. An
+// already revoked one keeps its time.
+func (s *Connections) RevokeOAuth(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `UPDATE agent_connections SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL`, id); err != nil {
+		return fmt.Errorf("mcp: revoke oauth connection: %w", err)
+	}
+	return nil
+}
 
 var errNotFound = wire.NewError(http.StatusNotFound, "not_found")
 
@@ -310,6 +358,17 @@ func (s *Connections) byToken(ctx context.Context, token string) (*connection, e
 		return nil, nil
 	}
 	hash := hashToken(token)
+	if s.oauth && strings.HasPrefix(token, OAuthTokenPrefix) {
+		c, err := s.one(ctx, func(cols string) string {
+			return `SELECT ` + cols + ` FROM agent_connections
+			WHERE id = (SELECT connection_id FROM mcp_oauth_tokens WHERE access_hash = $1 AND access_expires_at > NOW())
+			AND revoked_at IS NULL LIMIT 1`
+		}, hash[:])
+		if err != nil || c != nil {
+			return c, err
+		}
+		// A pasted key is random after "lv_", so it may start this way too.
+	}
 	return s.one(ctx, func(cols string) string {
 		return `SELECT ` + cols + ` FROM agent_connections
 		WHERE token_hash = $1 AND revoked_at IS NULL LIMIT 1`
