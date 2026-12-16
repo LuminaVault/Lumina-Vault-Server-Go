@@ -20,7 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// mcpModule is App+build's MCP block: /v1/mcp and /v1/me/agent-connections (5F).
+// mcpModules is App+build's MCP block: /v1/mcp and /v1/me/agent-connections (5F).
 // Personal-data tools reach the phone through this process's device broker, so
 // mcp flips with /v1/ws (flip-blockers.md, the ws bundle). With
 // MCP_OAUTH_ENABLED the OAuth sign-in module comes with it.
