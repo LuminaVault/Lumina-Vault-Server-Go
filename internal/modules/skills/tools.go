@@ -195,7 +195,7 @@ func (r *Runner) dispatch(ctx context.Context, tenant uuid.UUID, allowed map[str
 		if err != nil {
 			return toolErrorJSON("session_search failed: " + err.Error())
 		}
-		hits, err := r.memories.SearchDocuments(ctx, tenant, a.Query, vec, clampInt(a.Limit, 5, 1, 20), memorystore.SearchOptions{})
+		hits, err := r.memories.SearchDocuments(ctx, tenant, a.Query, vec, clampInt(a.Limit, 5, 1, 20), memorystore.SearchOptions{SkipGenerated: true})
 		if err != nil {
 			return toolErrorJSON("session_search failed: " + err.Error())
 		}

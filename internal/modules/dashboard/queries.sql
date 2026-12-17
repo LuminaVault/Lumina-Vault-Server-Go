@@ -1,11 +1,14 @@
 -- Dashboard (Swift: Sources/App/Dashboard/*). The multi-table aggregates live in
 -- aggregates.go as raw SQL: sqlc's analyzer rejects their nested scopes.
 
+-- These counts are of what the user saved; see notGenerated in aggregates_sql.go.
 -- name: CountMemories :one
-SELECT COUNT(*) FROM memories WHERE tenant_id = $1;
+SELECT COUNT(*) FROM memories WHERE tenant_id = $1
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL);
 
 -- name: CountMemoriesSince :one
-SELECT COUNT(*) FROM memories WHERE tenant_id = @tenant_id AND created_at >= @since::timestamptz;
+SELECT COUNT(*) FROM memories WHERE tenant_id = @tenant_id AND created_at >= @since::timestamptz
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL);
 
 -- name: LatestSpaceCompile :one
 SELECT last_compiled_at FROM spaces
@@ -28,10 +31,12 @@ SELECT COUNT(*) FROM achievement_progress WHERE tenant_id = $1 AND unlocked_at I
 SELECT COUNT(*)::int AS count FROM skill_run_log WHERE tenant_id = $1;
 
 -- name: CountConnections :one
-SELECT COUNT(*)::int AS count FROM memories WHERE tenant_id = $1 AND source_vault_file_id IS NOT NULL;
+SELECT COUNT(*)::int AS count FROM memories WHERE tenant_id = $1 AND source_vault_file_id IS NOT NULL
+  AND origin_kind <> 'skill';
 
 -- name: CountActiveSpaces :one
-SELECT COUNT(DISTINCT space_id)::int AS count FROM memories WHERE tenant_id = $1 AND space_id IS NOT NULL;
+SELECT COUNT(DISTINCT space_id)::int AS count FROM memories WHERE tenant_id = $1 AND space_id IS NOT NULL
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL);
 
 -- name: CountTodos :one
 SELECT COUNT(*)::int AS count FROM vault_files WHERE tenant_id = $1 AND metadata->>'isTodo' = 'true';

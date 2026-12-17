@@ -119,6 +119,7 @@ func (q *Queries) CountActiveProjects(ctx context.Context, tenantID uuid.UUID) (
 
 const countActiveSpaces = `-- name: CountActiveSpaces :one
 SELECT COUNT(DISTINCT space_id)::int AS count FROM memories WHERE tenant_id = $1 AND space_id IS NOT NULL
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 `
 
 func (q *Queries) CountActiveSpaces(ctx context.Context, tenantID uuid.UUID) (int32, error) {
@@ -153,6 +154,7 @@ func (q *Queries) CountBadges(ctx context.Context, tenantID uuid.UUID) (int64, e
 
 const countConnections = `-- name: CountConnections :one
 SELECT COUNT(*)::int AS count FROM memories WHERE tenant_id = $1 AND source_vault_file_id IS NOT NULL
+  AND origin_kind <> 'skill'
 `
 
 func (q *Queries) CountConnections(ctx context.Context, tenantID uuid.UUID) (int32, error) {
@@ -187,10 +189,12 @@ func (q *Queries) CountEnabledSkills(ctx context.Context, tenantID uuid.UUID) (i
 const countMemories = `-- name: CountMemories :one
 
 SELECT COUNT(*) FROM memories WHERE tenant_id = $1
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 `
 
 // Dashboard (Swift: Sources/App/Dashboard/*). The multi-table aggregates live in
 // aggregates.go as raw SQL: sqlc's analyzer rejects their nested scopes.
+// These counts are of what the user saved; see notGenerated in aggregates_sql.go.
 func (q *Queries) CountMemories(ctx context.Context, tenantID uuid.UUID) (int64, error) {
 	row := q.db.QueryRow(ctx, countMemories, tenantID)
 	var count int64
@@ -200,6 +204,7 @@ func (q *Queries) CountMemories(ctx context.Context, tenantID uuid.UUID) (int64,
 
 const countMemoriesSince = `-- name: CountMemoriesSince :one
 SELECT COUNT(*) FROM memories WHERE tenant_id = $1 AND created_at >= $2::timestamptz
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 `
 
 type CountMemoriesSinceParams struct {

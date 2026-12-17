@@ -80,7 +80,8 @@ type extractionJob struct {
 	sourceVaultFile    *uuid.UUID
 }
 
-// Tick enqueues the next changed memory, then claims and runs one job. It
+// Tick enqueues the next changed memory (not those of files the server wrote, whose
+// facts came from the vault already), then claims and runs one job. It
 // returns 1 when it ran a job.
 func (w *ExtractionWorker) Tick(ctx context.Context) (int, error) {
 	if _, err := w.Pool.Exec(ctx, `
@@ -93,6 +94,7 @@ WHERE NOT EXISTS (
     WHERE j.tenant_id = m.tenant_id AND j.memory_id = m.id
       AND j.content_fingerprint = encode(digest(m.content, 'sha256'), 'hex')
 )
+  AND NOT (m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 ORDER BY m.created_at ASC
 LIMIT 1
 ON CONFLICT DO NOTHING`); err != nil {

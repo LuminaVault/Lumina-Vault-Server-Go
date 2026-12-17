@@ -50,6 +50,8 @@ func TestAgainstPostgres(t *testing.T) {
 		"ReresolvePendingLeavesResolved":    testReresolvePending,
 		"LinkReadsAreTenantScoped":          testLinkTenancy,
 		"OrphansAndCounts":                  testOrphansAndCounts,
+		"GeneratedNoteIsFoundAndUpdated":    testGeneratedNote,
+		"BackfillReachesGeneratedFiles":     testBackfillGenerated,
 	} {
 		t.Run(name, func(t *testing.T) { fn(t, pool) })
 	}

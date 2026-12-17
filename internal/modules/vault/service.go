@@ -328,13 +328,27 @@ func (f *Files) upsertNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, 
 	return &id
 }
 
+// restoreNoteMemory is upsertNoteMemory for a file brought back from the trash or
+// the history. Deleting a file deletes its memory, and with it the record that the
+// server wrote the file, so a generated one is indexed as such again.
+func (f *Files) restoreNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, spaceID *uuid.UUID, path string, data []byte, sidecar *vaultfiles.Metadata) {
+	content, ok := vaultfiles.DecodeUTF8(data)
+	if !ok || f.indexer == nil || !chunkindex.IsGeneratedPath(path) {
+		f.upsertNoteMemory(ctx, tenant, fileID, spaceID, path, data, sidecar)
+		return
+	}
+	chunkindex.NewGeneratedNotes(f.memories, f.indexer).IndexBestEffort(ctx, chunkindex.GeneratedNote{
+		Tenant: tenant, FileID: fileID, SpaceID: spaceID, Path: path, Content: content,
+	})
+}
+
 func (f *Files) writeNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, spaceID *uuid.UUID, content string, sidecar *vaultfiles.Metadata) (uuid.UUID, error) {
 	// An embedding outage still writes the memory, without a vector.
 	vec, err := embedding.EmbedForWrite(ctx, f.embeddings, content, tenant, "vault.note")
 	if err != nil {
 		return uuid.Nil, err
 	}
-	existing, err := f.memories.IDBySourceVaultFileID(ctx, tenant, fileID)
+	existing, err := f.memories.NoteIDByVaultFile(ctx, tenant, fileID)
 	if err != nil {
 		return uuid.Nil, err
 	}

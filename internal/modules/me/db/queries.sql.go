@@ -784,6 +784,7 @@ JOIN spaces s ON s.id = m.space_id
 WHERE m.tenant_id = $1
   AND m.created_at >= $2::timestamptz AND m.created_at < $3::timestamptz
   AND m.review_state <> 'rejected'
+  AND NOT (m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 GROUP BY s.id, s.name
 ORDER BY count DESC, label ASC
 LIMIT 1
@@ -1035,6 +1036,7 @@ FROM memories
 WHERE tenant_id = $1
   AND review_state <> 'rejected'
   AND review_count + query_hit_count > 0
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
   AND (
       (last_reviewed_at >= $2::timestamptz AND last_reviewed_at < $3::timestamptz)
       OR (last_accessed_at >= $2::timestamptz AND last_accessed_at < $3::timestamptz)
@@ -1294,6 +1296,7 @@ FROM (
       AND (last_reviewed_at IS NULL OR last_reviewed_at < $3::timestamptz)
       AND (next_review_at IS NULL OR next_review_at <= $4::timestamptz)
       AND created_at < $5::timestamptz
+      AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 ) dated
 WHERE local_day::text IN ($6::text, $7::text, $8::text)
    OR (to_char(local_day, 'MM-DD') = $9::text
@@ -1402,6 +1405,7 @@ WITH activity_days AS (
     SELECT DISTINCT (created_at AT TIME ZONE $1::text)::date AS day
     FROM memories
     WHERE tenant_id = $2::uuid
+      AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
     UNION
     SELECT DISTINCT (created_at AT TIME ZONE $1::text)::date AS day
     FROM conversations
@@ -1446,6 +1450,7 @@ const todayLastMemory = `-- name: TodayLastMemory :one
 
 SELECT id, content, created_at FROM memories
 WHERE tenant_id = $1 AND review_state <> 'rejected'
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 ORDER BY created_at DESC, id DESC
 LIMIT 1
 `
@@ -1458,7 +1463,9 @@ type TodayLastMemoryRow struct {
 
 // ─── /v1/me/today (MeTodayService.swift) ──────────────────────────────────
 // MemoryRepository.listPaginated(limit: 1): every state but rejected,
-// created_at DESC (NULLs first, as Postgres sorts them), id DESC.
+// created_at DESC (NULLs first, as Postgres sorts them), id DESC. Files the server
+// wrote (chunkindex.GeneratedNotes) are not the user's, here and wherever this
+// file says origin_kind = 'skill'.
 func (q *Queries) TodayLastMemory(ctx context.Context, tenantID uuid.UUID) (TodayLastMemoryRow, error) {
 	row := q.db.QueryRow(ctx, todayLastMemory, tenantID)
 	var i TodayLastMemoryRow

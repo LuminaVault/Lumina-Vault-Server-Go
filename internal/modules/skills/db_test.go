@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"lumina/internal/apns"
 	"lumina/internal/auth"
+	"lumina/internal/chunkindex"
 	"lumina/internal/config"
 	"lumina/internal/dbtest"
 	"lumina/internal/devicerpc"
@@ -336,6 +337,42 @@ func testSkillRunner(t *testing.T, v dbEnv) {
 		var status string
 		require.NoError(t, v.pool.QueryRow(ctx, `SELECT status FROM skill_run_log WHERE tenant_id = $1 AND name = $2`, tenant, rewrite.Name).Scan(&status))
 		require.Equal(t, "error", status)
+	})
+
+	// A brief is searchable, but the next run's session_search does not find it: the
+	// daily brief asks for open questions and would otherwise repeat itself.
+	t.Run("a saved memo is indexed and hidden from later runs", func(t *testing.T) {
+		tenant := v.user()
+		memo := "memos/{date}/daily-brief.md"
+		mf := testManifest("brief", []string{"session_search"}, []skills.Output{{Kind: skills.OutputMemo, Path: &memo}})
+		repo := memorystore.New(v.pool, nil)
+		question := "Open question: which plumber?"
+		vec, err := embedding.Deterministic{}.Embed(ctx, question, tenant)
+		require.NoError(t, err)
+		_, err = repo.Create(ctx, memorystore.CreateParams{Tenant: tenant, Content: question, Embedding: vec})
+		require.NoError(t, err)
+		transport := &scriptedTransport{steps: []string{
+			contentStep("First brief. Open question: zarquonfirst."),
+			toolCallStep("session_search", `{"query":"open question","limit":20}`),
+			contentStep("Second brief."),
+		}}
+		r := v.runner(runnerDeps{transport: transport})
+		r.notes = chunkindex.NewGeneratedNotes(repo, chunkindex.NewIndexer(chunkindex.NewChunkRepository(v.pool), embedding.Deterministic{}, nil))
+		user := runUser{tenant: tenant, tier: "trial", username: "u"}
+		_, err = r.Run(ctx, mf, user, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, memories(t, tenant), 2, "the question and the brief")
+		var chunks int
+		require.NoError(t, v.pool.QueryRow(ctx, `SELECT count(*) FROM memory_chunks WHERE tenant_id = $1 AND text LIKE '%zarquonfirst%'`, tenant).Scan(&chunks))
+		require.Equal(t, 1, chunks)
+
+		_, err = r.Run(ctx, mf, user, nil, nil)
+		require.NoError(t, err)
+		calls := transport.payloads()
+		last := string(calls[len(calls)-1])
+		require.Contains(t, last, "which plumber?", "the search ran and found the user's memory")
+		require.NotContains(t, last, "zarquonfirst")
+		require.Len(t, memories(t, tenant), 2, "the same day's brief keeps one memory")
 	})
 
 	// The reflection skills' memo: {slug} is the run's topic, and autosave: false

@@ -161,6 +161,12 @@ func (a *agent) gate(c entitlement.Capability) echo.MiddlewareFunc {
 		entitlement.PGCredentials(a.pool, a.box), hermesresolve.IsUserOverride)
 }
 
+// generatedNotes makes the files skills and memos write searchable.
+func (a *agent) generatedNotes() *chunkindex.GeneratedNotes {
+	return chunkindex.NewGeneratedNotes(a.memories, chunkindex.NewIndexer(
+		chunkindex.NewChunkRepository(a.pool), a.embeddings, chunkindex.NewLinkRepository(a.pool)))
+}
+
 // modules builds the four 4F modules. links is the link-capture service the capture
 // route uses, enrichment its enrichment service.
 func (a *agent) modules(links *capture.Service, enrichment *capture.EnrichmentService) []httpserver.Module {
@@ -192,6 +198,7 @@ func (a *agent) modules(links *capture.Service, enrichment *capture.EnrichmentSe
 		Service: service,
 		Memo: memoryagent.NewMemoService(memoryagent.MemoOptions{
 			Transport: transport, Memories: a.memories, Embeddings: a.embeddings, Paths: a.paths, Store: store,
+			Notes:        a.generatedNotes(),
 			DefaultModel: a.cfg.HermesDefaultModel,
 		}),
 		FollowUps: &memoryagent.FollowUpGenerator{Transport: transport, DefaultModel: a.cfg.HermesDefaultModel},

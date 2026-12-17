@@ -238,6 +238,7 @@ JOIN memories m ON m.id = c.memory_id
 WHERE c.tenant_id = $1
   AND m.tenant_id = $1
   AND m.review_state <> 'rejected'
+  AND NOT (m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 ORDER BY f.rrf DESC, f.distance ASC NULLS LAST
 LIMIT $2::int
 `
@@ -290,6 +291,7 @@ FROM memories
 WHERE tenant_id = $2
   AND embedding IS NOT NULL
   AND review_state <> 'rejected'
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 ORDER BY distance ASC
 LIMIT $3::int
 `
