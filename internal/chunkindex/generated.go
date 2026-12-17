@@ -8,6 +8,7 @@ import (
 	"lumina/internal/ids"
 	"lumina/internal/memorystore"
 	"lumina/internal/swiftstr"
+	"regexp"
 
 	"github.com/google/uuid"
 )
@@ -23,6 +24,16 @@ type GeneratedNotes struct {
 	memories *memorystore.Repository
 	indexer  *Indexer
 }
+
+// generatedPathPattern is where the server writes by itself: memos and briefs, the
+// reflection skills' notes, and <space>/jobs/ results. Postgres reads it too.
+const generatedPathPattern = `^(memos/.+|reflections/.+|[^/]+/jobs/[^/]+)\.md$`
+
+var generatedPath = regexp.MustCompile(generatedPathPattern)
+
+// IsGeneratedPath reports whether the server writes files at path by itself. A user
+// can put a note there too, so it is only for files whose origin is not recorded.
+func IsGeneratedPath(path string) bool { return generatedPath.MatchString(path) }
 
 // NewGeneratedNotes builds a GeneratedNotes.
 func NewGeneratedNotes(memories *memorystore.Repository, indexer *Indexer) *GeneratedNotes {

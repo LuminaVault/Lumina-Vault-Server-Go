@@ -213,7 +213,7 @@ func (m *Module) restoreVersion(c *echo.Context) error {
 		return err
 	}
 	if isNotePath(path) {
-		m.files.upsertNoteMemory(ctx, tenant, id, spaceID, path, data, saved.Metadata)
+		m.files.restoreNoteMemory(ctx, tenant, id, spaceID, path, data, saved.Metadata)
 	}
 	vaultgit.Touch(tenant, "restore", ids.Upper(actor), "")
 	slog.InfoContext(ctx, "vault version restore", "tenant", ids.Upper(tenant), "path", path, "sha", c.Param("sha"))

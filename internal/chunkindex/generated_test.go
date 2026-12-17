@@ -100,6 +100,19 @@ func testBackfillGenerated(t *testing.T, pool *pgxpool.Pool) {
 	vaultFile(t, pool, paths, tenant, "memos/2026-12-01/daily-brief.md", "Old brief zarquonmonday.")
 	vaultFile(t, pool, paths, tenant, "work/jobs/digest-2026-12-01.md", "Old digest zarquondigest.")
 	vaultFile(t, pool, paths, tenant, "memos/2026-12-02/blank.md", " \n")
+	vaultFile(t, pool, paths, tenant, "reflections/2026-12-01/patterns-sleep.md", "Old reflection zarquonpattern.")
+	// Memories with nothing to chunk must not be offered forever.
+	for range 3 {
+		_, err := repo.Create(ctx, memorystore.CreateParams{Tenant: tenant, Content: "  "})
+		require.NoError(t, err)
+	}
+	// A brief the compile job read before it was indexed still gets its own memory.
+	read := vaultFile(t, pool, paths, tenant, "memos/2026-12-03/daily-brief.md", "Read brief zarquonread.")
+	_, err := repo.Create(ctx, memorystore.CreateParams{
+		Tenant: tenant, Content: "Fact from the brief.", SourceVaultFileID: &read,
+		Contribution: &memorystore.Contribution{Operation: memorystore.OperationCreate, Actor: memorystore.ActorModel, Source: memorystore.SourceKnowledgeCompile},
+	})
+	require.NoError(t, err)
 	vaultFile(t, pool, paths, tenant, "inbox/upload.md", "Still processing zarquonupload.")
 	vaultFile(t, pool, paths, other, "memos/2026-12-01/daily-brief.md", "Someone else's zarquonother.")
 	// Two facts compiled from one file: they share its chunks.
@@ -127,13 +140,16 @@ func testBackfillGenerated(t *testing.T, pool *pgxpool.Pool) {
 		calls++
 		require.Less(t, calls, 10, "the backfill never finishes")
 	}
-	require.Equal(t, 3, total, "the compiled file once, the brief and the digest")
-	for _, word := range []string{"zarquonmonday", "zarquondigest", "zarquoncompiled"} {
+	require.Equal(t, 5, total, "two briefs, the digest, the reflection, and the compiled file once")
+	for _, word := range []string{"zarquonmonday", "zarquondigest", "zarquonpattern", "zarquonread", "zarquoncompiled"} {
 		require.NotNil(t, finding(t, pool, tenant, word), word)
 	}
 	for _, word := range []string{"zarquonupload", "zarquonother"} {
 		require.Nil(t, finding(t, pool, tenant, word), word)
 	}
+	own, err := repo.NoteIDByVaultFile(ctx, tenant, read)
+	require.NoError(t, err)
+	require.NotNil(t, own)
 	mine, err := repo.List(ctx, other)
 	require.NoError(t, err)
 	require.Empty(t, mine, "another tenant's files are untouched")

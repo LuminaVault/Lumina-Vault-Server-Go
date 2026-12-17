@@ -346,7 +346,10 @@ func testSkillRunner(t *testing.T, v dbEnv) {
 		memo := "memos/{date}/daily-brief.md"
 		mf := testManifest("brief", []string{"session_search"}, []skills.Output{{Kind: skills.OutputMemo, Path: &memo}})
 		repo := memorystore.New(v.pool, nil)
-		_, err := repo.Create(ctx, memorystore.CreateParams{Tenant: tenant, Content: "Open question: which plumber?"})
+		question := "Open question: which plumber?"
+		vec, err := embedding.Deterministic{}.Embed(ctx, question, tenant)
+		require.NoError(t, err)
+		_, err = repo.Create(ctx, memorystore.CreateParams{Tenant: tenant, Content: question, Embedding: vec})
 		require.NoError(t, err)
 		transport := &scriptedTransport{steps: []string{
 			contentStep("First brief. Open question: zarquonfirst."),

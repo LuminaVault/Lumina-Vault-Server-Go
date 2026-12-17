@@ -409,6 +409,7 @@ func testStreak(t *testing.T, v env) {
 		v.briefOn(briefs, d)
 	}
 	require.Equal(t, 1, streak(briefs))
+	require.Equal(t, 1, num(t, v.get(briefs, "/v1/dashboard/stats"), "memoriesTotal"), "nor something they saved")
 }
 
 func testSeededStats(t *testing.T, v env) {

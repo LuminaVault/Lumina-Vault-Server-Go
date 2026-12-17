@@ -2,9 +2,11 @@ package vault
 
 import (
 	"encoding/json"
+	"lumina/internal/chunkindex"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -56,6 +58,23 @@ func TestTrashRoutes(t *testing.T) {
 		body := v.do(u, http.MethodGet, "/v1/vault/files/"+path, nil, nil)
 		require.Equal(t, http.StatusOK, body.code)
 		require.Equal(t, "hello", string(body.body))
+	})
+
+	t.Run("a restored brief is still the server's, a restored note the user's", func(t *testing.T) {
+		v.module.files.indexer = chunkindex.NewIndexer(chunkindex.NewChunkRepository(v.pool), stubEmbedder{}, nil)
+		t.Cleanup(func() { v.module.files.indexer = nil })
+		for path, origin := range map[string]string{"memos/2026-12-16/daily-brief.md": "skill", "ideas/plan.md": "legacy"} {
+			u := v.user("trial")
+			// Upload saves to the inbox; the move puts the file where the server writes.
+			r := v.move(u, v.upload(u, path[strings.LastIndex(path, "/")+1:], "Words to find."), path)
+			require.Equal(t, http.StatusOK, r.code, string(r.body))
+			v.deleteFile(u, path)
+			r = v.restore(u, v.trash(u)[0].Id.String())
+			require.Equal(t, http.StatusOK, r.code, string(r.body))
+			var got string
+			require.NoError(t, v.pool.QueryRow(t.Context(), `SELECT origin_kind FROM memories WHERE tenant_id = $1`, u).Scan(&got))
+			require.Equal(t, origin, got, path)
+		}
 	})
 
 	t.Run("a taken path restores beside it", func(t *testing.T) {

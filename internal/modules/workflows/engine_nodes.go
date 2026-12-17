@@ -106,7 +106,7 @@ func (e *Engine) executeNode(ctx context.Context, node WorkflowNodeDTO, run clai
 			return nil, err
 		}
 		hits, err := e.d.Memories.SearchDocuments(ctx, run.tenant, query, vec,
-			min(20, swiftInt(configOr(node, "5", "limit"), 5)), memorystore.SearchOptions{})
+			min(20, swiftInt(configOr(node, "5", "limit"), 5)), memorystore.SearchOptions{SkipGenerated: true})
 		if err != nil {
 			return nil, err
 		}

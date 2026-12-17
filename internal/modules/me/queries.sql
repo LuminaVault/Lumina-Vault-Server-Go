@@ -304,6 +304,7 @@ FROM memories
 WHERE tenant_id = sqlc.arg(tenant_id)
   AND review_state <> 'rejected'
   AND review_count + query_hit_count > 0
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
   AND (
       (last_reviewed_at >= sqlc.arg(start)::timestamptz AND last_reviewed_at < sqlc.arg(end_at)::timestamptz)
       OR (last_accessed_at >= sqlc.arg(start)::timestamptz AND last_accessed_at < sqlc.arg(end_at)::timestamptz)
@@ -387,6 +388,7 @@ JOIN spaces s ON s.id = m.space_id
 WHERE m.tenant_id = sqlc.arg(tenant_id)
   AND m.created_at >= sqlc.arg(start)::timestamptz AND m.created_at < sqlc.arg(end_at)::timestamptz
   AND m.review_state <> 'rejected'
+  AND NOT (m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 GROUP BY s.id, s.name
 ORDER BY count DESC, label ASC
 LIMIT 1;
