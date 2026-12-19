@@ -2570,3 +2570,11 @@ Deliberate changes from Swift, made after the archive (`docs/post-archive-backlo
 - Tests: `TestRouterDashboardIsServed` (`cmd/App`), `TestDashboardSumsThisMonthAndCarriesTheDefaultBudget`
   (`internal/modules/llmrouter`). Parity: `llm-router/06-dashboard` drops its three dashboard
   steps and `08-smoke` its one.
+
+### A managed turn off Auto releases its budget reservation
+
+- Owner decision 2026-12-19. The routed stream asks Cerberus for a decision, and Cerberus reserves the predicted cost
+  against the tenant's month. Only managed Auto got a route that settled it. Every other decision ran on the gateway
+  fallback and left the reservation in `router_monthly_usage` until month end, so each such turn used up the hard budget
+  for nothing. Swift does the same; Go now releases it.
+- Test: `TestManagedTurnOffAutoReleasesItsReservation` (`internal/llm`). Parity snapshots no `router_monthly_usage`.
