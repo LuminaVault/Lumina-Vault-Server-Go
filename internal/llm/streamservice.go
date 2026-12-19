@@ -363,6 +363,10 @@ func (s *RoutedStreamService) ChatStream(ctx context.Context, sessionKey, sessio
 			s.streamDecided(ctx, sessionKey, sessionID, req, *plan.freeLane, forward, fail)
 			return
 		}
+		if plan.direct != nil {
+			s.streamDecided(ctx, sessionKey, sessionID, req, *plan.direct, forward, fail)
+			return
+		}
 		started := time.Now()
 		outputCharacters := 0
 		request := req
@@ -419,7 +423,10 @@ type managedAutoRoute struct {
 
 type managedPlan struct {
 	freeLane *Decision
-	route    *managedAutoRoute
+	// direct is a managed decision with Anthropic in front, which the transport
+	// streams itself and settles; the gateway cannot dispatch to Anthropic.
+	direct *Decision
+	route  *managedAutoRoute
 }
 
 func (s *RoutedStreamService) managedPlan(ctx context.Context, req ChatRequest) (managedPlan, error) {
@@ -438,6 +445,9 @@ func (s *RoutedStreamService) managedPlan(ctx context.Context, req ChatRequest) 
 	picked := s.Router.Pick(pickCtx, "", CapabilityHigh, values.CurrentUser)
 	if picked.Cerberus != nil && picked.Cerberus.IsFreeLane {
 		return managedPlan{freeLane: &picked}, nil
+	}
+	if picked.ManagedTrialPrepended || picked.Primary.Provider == Anthropic {
+		return managedPlan{direct: &picked}, nil
 	}
 	decision := picked.RemovingManagedTrialRoute()
 	c := decision.Cerberus
