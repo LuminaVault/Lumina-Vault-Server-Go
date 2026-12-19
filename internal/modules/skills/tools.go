@@ -380,6 +380,10 @@ func (r *Runner) photosSearch(ctx context.Context, tenant uuid.UUID, query *stri
 
 func (r *Runner) photoHits(ctx context.Context, tenant uuid.UUID, query string, limit int) ([]map[string]string, error) {
 	vec, err := r.embeddings.Embed(ctx, query, tenant)
+	if embedding.Disabled(err) {
+		// Photos are found by meaning only, so with embeddings off none are.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

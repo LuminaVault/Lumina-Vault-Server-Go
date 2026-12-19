@@ -18,7 +18,7 @@ import (
 // degraded save.
 func EmbedForWrite(ctx context.Context, svc Service, text string, tenant uuid.UUID, operation string) ([]float32, error) {
 	vec, err := svc.Embed(ctx, text, tenant)
-	if err == nil {
+	if err == nil || Disabled(err) {
 		return vec, nil
 	}
 	if cancelled := cancellation(ctx, err); cancelled != nil {
@@ -32,7 +32,7 @@ func EmbedForWrite(ctx context.Context, svc Service, text string, tenant uuid.UU
 // fails, so the caller runs a lexical-only search.
 func EmbedForQuery(ctx context.Context, svc Service, query string, tenant uuid.UUID, operation string) ([]float32, error) {
 	vec, err := svc.Embed(ctx, query, tenant)
-	if err == nil {
+	if err == nil || Disabled(err) {
 		return vec, nil
 	}
 	if cancelled := cancellation(ctx, err); cancelled != nil {
@@ -49,6 +49,9 @@ func EmbedBatchForWrite(ctx context.Context, svc Service, texts []string, tenant
 	vecs, err := EmbedBatch(ctx, svc, texts, tenant)
 	if err == nil {
 		return vecs, nil
+	}
+	if Disabled(err) {
+		return make([][]float32, len(texts)), nil
 	}
 	if cancelled := cancellation(ctx, err); cancelled != nil {
 		return nil, cancelled

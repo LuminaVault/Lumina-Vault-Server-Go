@@ -50,6 +50,9 @@ func TestJ2JobsFollowSwiftStartConditions(t *testing.T) {
 	reembed.EmbeddingReembedEnabled = "true"
 	require.Contains(t, j2Names(reembed, embedding.KindDeterministic), "EmbeddingReembedService")
 
+	// With embeddings off neither re-embed nor heal runs, whatever the flags say.
+	require.NotContains(t, j2Names(reembed, embedding.KindOff), "EmbeddingReembedService")
+
 	// SynthesisWorker is the one J2 job Swift starts under LV_ENVIRONMENT=test.
 	test := all
 	test.LVEnvironment = "test"

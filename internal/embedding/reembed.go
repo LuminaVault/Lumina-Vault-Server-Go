@@ -254,8 +254,8 @@ func (s *ReembedService) stop() {
 // RunToCompletion walks every target to completion. It returns false, having done
 // nothing, while the deterministic stub is the active provider.
 func (s *ReembedService) RunToCompletion(ctx context.Context) (bool, error) {
-	if s.ActiveKind == KindDeterministic {
-		s.Logger.Warn("embedding.reembed refused: active embedding provider is deterministic, so re-embedding would only rewrite hash noise. Set EMBEDDING_PROVIDER to a real provider (e.g. openrouter) first.")
+	if !s.ActiveKind.makesVectors() {
+		s.Logger.Warn(fmt.Sprintf("embedding.reembed refused: active embedding provider is %s, so re-embedding would only rewrite hash noise or nothing. Set EMBEDDING_PROVIDER to a real provider (e.g. openrouter) first.", s.ActiveKind))
 		return false, nil
 	}
 	names := make([]string, 0, len(s.Targets))
@@ -310,7 +310,7 @@ func (s *ReembedService) runTarget(ctx context.Context, target ReembedTarget) er
 
 // RunBatch re-embeds one batch of target after its persisted cursor.
 func (s *ReembedService) RunBatch(ctx context.Context, target ReembedTarget) (BatchResult, error) {
-	if s.ActiveKind == KindDeterministic {
+	if !s.ActiveKind.makesVectors() {
 		return BatchResult{Kind: BatchAlreadyComplete}, nil
 	}
 	current, err := s.Progress(ctx, target)
@@ -411,8 +411,8 @@ func (s *ReembedService) DelayAfterFailedBatch() time.Duration {
 
 // HealMissing is one heal pass over every heal target.
 func (s *ReembedService) HealMissing(ctx context.Context) (HealResult, error) {
-	if s.ActiveKind == KindDeterministic {
-		s.Logger.Warn("embedding.heal refused: active embedding provider is deterministic")
+	if !s.ActiveKind.makesVectors() {
+		s.Logger.Warn(fmt.Sprintf("embedding.heal refused: active embedding provider is %s", s.ActiveKind))
 		return HealResult{Kind: HealRefused}, nil
 	}
 	var healed, failed int

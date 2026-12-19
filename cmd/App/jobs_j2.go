@@ -69,8 +69,9 @@ func j2Jobs(pool *pgxpool.Pool, cfg config.Config, embeddings embedding.Service,
 	}
 	// Re-embed off by default (each row is a paid call); heal on by default but
 	// only with a real provider, so it does not run on deterministic.
-	reembedOn := swiftBoolDefaultFalse(cfg.EmbeddingReembedEnabled)
-	healOn := swiftBoolDefaultTrue(cfg.EmbeddingHealEnabled) && embeddingKind != embedding.KindDeterministic
+	// Neither runs with embeddings off, whatever the flags say.
+	reembedOn := swiftBoolDefaultFalse(cfg.EmbeddingReembedEnabled) && embeddingKind != embedding.KindOff
+	healOn := swiftBoolDefaultTrue(cfg.EmbeddingHealEnabled) && embeddingKind.MakesVectors()
 	if cfg.LVEnvironment != "test" && (reembedOn || healOn) {
 		minutes := func(raw string, def int) time.Duration {
 			return time.Duration(max(1, swiftInt(raw, def))) * time.Minute

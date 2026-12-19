@@ -233,11 +233,15 @@ func (m *Module) indexPhotos(c *echo.Context) error {
 		var vector *string
 		if src, ok := EmbedSource(item.OcrText, tags); ok {
 			vec, err := m.embedder.Embed(ctx, src, tenant)
-			if err != nil {
+			switch {
+			case embedding.Disabled(err):
+				// Embeddings are off: the row is kept with a NULL vector.
+			case err != nil:
 				return err
+			default:
+				lit := embedding.FormatVector(vec)
+				vector = &lit
 			}
-			lit := embedding.FormatVector(vec)
-			vector = &lit
 		}
 		var tagParam []string
 		if len(tags) > 0 {

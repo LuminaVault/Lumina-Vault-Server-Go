@@ -92,6 +92,22 @@ func testMemoryIndexStoresAnswer(t *testing.T, pool *pgxpool.Pool) {
 	require.Equal(t, 0, n)
 }
 
+// With embeddings off the answer is still saved, with a NULL vector, and the job
+// completes instead of retrying forever.
+func testMemoryIndexWithEmbeddingsOff(t *testing.T, pool *pgxpool.Pool) {
+	tenant := newTenant(t, pool)
+	w := newMemoryIndex(pool, embedding.Off{}, nil)
+	enqueueOutput(t, pool, tenant, "msg-off", "the dentist is on Tuesday")
+
+	n, err := w.Tick(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	status, _, _ := jobStatus(t, pool, tenant, "msg-off")
+	require.Equal(t, "completed", status)
+	require.Equal(t, 1, countRows(t, pool,
+		`SELECT count(*) FROM memories WHERE tenant_id = $1 AND origin_source_id = 'msg-off' AND embedding IS NULL`, tenant))
+}
+
 // A memory already saved for the same source isn't saved twice: the job completes
 // without an embed.
 func testMemoryIndexSkipsExistingMemory(t *testing.T, pool *pgxpool.Pool) {
