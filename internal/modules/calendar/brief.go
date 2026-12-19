@@ -199,6 +199,10 @@ func (b *briefService) match(ctx context.Context, tenant uuid.UUID, ev briefEven
 		return nil, nil
 	}
 	vector, err := b.embeddings.Embed(ctx, query, tenant)
+	if embedding.Disabled(err) {
+		// Matching is by meaning only, so with embeddings off there is none.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

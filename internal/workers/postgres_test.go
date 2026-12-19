@@ -54,6 +54,7 @@ func TestJ1JobsAgainstPostgres(t *testing.T) {
 		// MemoryIndexWorker (W5 job port). Swift has no test of the worker itself.
 		"MemoryIndexStoresAnswer":        testMemoryIndexStoresAnswer,
 		"MemoryIndexSkipsExistingMemory": testMemoryIndexSkipsExistingMemory,
+		"MemoryIndexWithEmbeddingsOff":   testMemoryIndexWithEmbeddingsOff,
 		"MemoryIndexRetriesOnFailure":    testMemoryIndexRetriesOnFailure,
 		"MemoryIndexKeepGate":            testMemoryIndexKeepGate,
 		// Go only: the rest of the jobs' database effects.

@@ -150,6 +150,10 @@ func (w *MemoryIndex) index(ctx context.Context, j memoryIndexJob, d keepjudge.D
 	case errors.Is(err, pgx.ErrNoRows):
 		content := swiftstr.Prefix(j.content, memoryIndexMaxChars)
 		vector, err := w.Embeddings.Embed(ctx, content, j.tenant)
+		if embedding.Disabled(err) {
+			// Embeddings are off: the memory is saved with a NULL vector.
+			vector, err = nil, nil
+		}
 		if err != nil {
 			return err
 		}
