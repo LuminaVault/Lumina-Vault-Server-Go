@@ -590,6 +590,14 @@ func (q *qa) seedReserved(tenant uuid.UUID, micros int64) {
 		VALUES ($1, date_trunc('month', CURRENT_DATE)::date, $2)`, tenant, micros)
 }
 
+// reserveOnPick adds a pick's reservation to the month, as Cerberus's Reserve does.
+func (q *qa) reserveOnPick(tenant uuid.UUID, micros int64) func() {
+	return func() {
+		q.exec(`UPDATE router_monthly_usage SET reserved_usd_micros = reserved_usd_micros + $2
+			WHERE tenant_id = $1 AND month = date_trunc('month', CURRENT_DATE)::date`, tenant, micros)
+	}
+}
+
 func (q *qa) reserved(tenant uuid.UUID) int64 {
 	q.t.Helper()
 	var n int64
@@ -915,9 +923,9 @@ func TestTheBuiltAppSendsNoActionFrameWithNoToolRoute(t *testing.T) {
 func TestNoToolRouteFallsBackToClassic(t *testing.T) {
 	q := newQA(t, qaPool(t), qaOptions{})
 	user, conversation := q.seed("pro")
-	// Ours plus another in-flight request's.
-	q.seedReserved(user, 6000)
-	router := &fixedRouter{decision: paidDecision(user, gatewayRoute, 1000)}
+	// Another in-flight request's; every pick reserves ours, as Cerberus does.
+	q.seedReserved(user, 5000)
+	router := &fixedRouter{decision: paidDecision(user, gatewayRoute, 1000), reserve: q.reserveOnPick(user, 1000)}
 	q = newQA(t, q.pool, qaOptions{router: router})
 
 	fs := q.send(user, conversation, body(qaBody{}))
@@ -925,7 +933,8 @@ func TestNoToolRouteFallsBackToClassic(t *testing.T) {
 	assert.Equal(t, "classic answer", tokens(fs))
 	assert.False(t, hasFrame(fs, "assistant_action"))
 	assert.Equal(t, "done", fs[len(fs)-1]["type"])
-	// Released before the classic path picks its own route, exactly once.
+	// Each pick's reservation released exactly once: the quick path's before
+	// the classic path picks its own, and the classic path's after its turn.
 	assert.Equal(t, int64(5000), q.reserved(user))
 	assert.Equal(t, int32(2), router.picks.Load())
 	requests := q.gateway.all()
@@ -940,14 +949,16 @@ func TestPaidFirstRoundFailureReleasesOnceThenAnswersClassic(t *testing.T) {
 	adapter := newAdapter(llm.Anthropic, fail())
 	q := newQA(t, pool, qaOptions{})
 	user, conversation := q.seed("pro")
-	q.seedReserved(user, 6000)
-	q = newQA(t, pool, qaOptions{router: &fixedRouter{decision: paidDecision(user, haikuRoute, 1000)}, adapters: []llm.Adapter{adapter}})
+	q.seedReserved(user, 5000)
+	router := &fixedRouter{decision: paidDecision(user, haikuRoute, 1000), reserve: q.reserveOnPick(user, 1000)}
+	q = newQA(t, pool, qaOptions{router: router, adapters: []llm.Adapter{adapter}})
 
 	fs := q.send(user, conversation, body(qaBody{}))
 
 	assert.Equal(t, "classic answer", tokens(fs))
 	assert.Len(t, adapter.completionPayloads(), 1)
-	// The transport released it; a second release would leave 4000.
+	// The transport released the first round's; the classic turn released its
+	// own. A second release of either would leave 4000, a leak 6000.
 	assert.Equal(t, int64(5000), q.reserved(user))
 }
 
