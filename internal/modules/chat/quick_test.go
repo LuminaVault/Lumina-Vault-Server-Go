@@ -955,10 +955,12 @@ func TestPaidFirstRoundFailureReleasesOnceThenAnswersClassic(t *testing.T) {
 
 	fs := q.send(user, conversation, body(qaBody{}))
 
-	assert.Equal(t, "classic answer", tokens(fs))
+	// With Anthropic in front the classic turn streams from Anthropic through
+	// the transport, not through the gateway (which production does not run).
+	assert.Equal(t, "lane answer", tokens(fs))
 	assert.Len(t, adapter.completionPayloads(), 1)
-	// The transport released the first round's; the classic turn released its
-	// own. A second release of either would leave 4000, a leak 6000.
+	// The transport released the first round's and settled the classic turn's.
+	// A second release of either would leave 4000, a leak 6000.
 	assert.Equal(t, int64(5000), q.reserved(user))
 }
 
