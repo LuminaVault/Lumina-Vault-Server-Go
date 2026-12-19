@@ -2578,3 +2578,6 @@ Deliberate changes from Swift, made after the archive (`docs/post-archive-backlo
   fallback and left the reservation in `router_monthly_usage` until month end, so each such turn used up the hard budget
   for nothing. Swift does the same; Go now releases it.
 - Test: `TestManagedTurnOffAutoReleasesItsReservation` (`internal/llm`). Parity snapshots no `router_monthly_usage`.
+### EMBEDDING_PROVIDER=off
+
+Owner decision 2026-12-19: no paid embedding provider for now; pgvector stays, and embeddings may be off. Swift had no "off": an unknown value, and Go's until now, falls back to deterministic hash vectors, which would be stored in the real columns. `off` (also `none`, `disabled`) calls no provider, not even a fallback; writes store a NULL embedding and queries run lexically, without the degradation warning. Re-embed and heal never run under off. The four direct callers (`apple` photo index, `calendar` meeting brief, the `skills` photo search tool, the `workers` memory index) store no vector or find nothing instead of failing. Tests: `TestOffEmbedsNothingAndDegradesQuietly`, `TestKindParse`, `TestJ2JobsFollowSwiftStartConditions`, `MemoryIndexWithEmbeddingsOff`. Parity never sets off.
