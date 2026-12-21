@@ -83,7 +83,8 @@ func (c *Client) do(ctx context.Context, hc *http.Client, op, method, u string, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, rd)
 	if err != nil {
-		return nil, fmt.Errorf("gdrive %s: %w", op, err)
+		// The parse error quotes u, which may be a session URL.
+		return nil, fmt.Errorf("gdrive %s: invalid request URL", op)
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	for k, v := range hdr {
@@ -91,6 +92,12 @@ func (c *Client) do(ctx context.Context, hc *http.Client, op, method, u string, 
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
+		// *url.Error prints the full URL, and a session URL carries Google's
+		// upload_id: keep only the cause.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return nil, fmt.Errorf("gdrive %s: %w", op, err)
 	}
 	return resp, nil
@@ -288,11 +295,7 @@ func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Read
 func (c *Client) chunkResult(resp *http.Response, off, sent int64, final bool) (id string, size int64, done bool, acked int64, err error) {
 	const op = "upload chunk"
 	if resp.StatusCode == http.StatusPermanentRedirect {
-		if final && sent > 0 && resp.Header.Get("Range") == "" {
-			// A final chunk answered 308 with no Range kept nothing.
-			return "", 0, false, 0, nil
-		}
-		acked = sent
+		// No Range header means Drive has stored nothing: acked stays 0.
 		if rg := resp.Header.Get("Range"); rg != "" {
 			var last int64
 			if _, serr := fmt.Sscanf(rg, "bytes=0-%d", &last); serr != nil {
@@ -302,10 +305,8 @@ func (c *Client) chunkResult(resp *http.Response, off, sent int64, final bool) (
 			if acked < 0 || acked > sent {
 				return "", 0, false, 0, fmt.Errorf("gdrive %s: inconsistent Range header", op)
 			}
-		} else if final {
-			return "", 0, false, 0, nil
 		}
-		if final && acked == sent {
+		if final && sent > 0 && acked == sent {
 			return "", 0, false, 0, fmt.Errorf("gdrive %s: server did not finish after final chunk", op)
 		}
 		return "", 0, false, acked, nil

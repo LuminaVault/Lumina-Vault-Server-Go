@@ -81,12 +81,29 @@ type putRec struct {
 	n         int
 }
 
-func uploadServer(t *testing.T, puts *[]putRec, mu *sync.Mutex, ack func(i int, rng string) (rangeHdr string)) http.Handler {
-	var srvURL string
+// sessionPath stands in for the secret part of a session URL.
+const sessionPath = "/session/SECRETSESSION"
+
+type uploadStub struct {
+	mu   sync.Mutex
+	puts []putRec
+	kept []byte // the bytes the server stored, in order
+}
+
+func (s *uploadStub) snapshot() ([]putRec, []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.puts, s.kept
+}
+
+// keepAll stores every byte of every chunk.
+func keepAll(int) int { return -1 }
+
+// handler is a resumable-upload server. keep says how many bytes of PUT number i
+// it stores (negative: all). Like Drive, a 308 carries Range whenever anything
+// is stored.
+func (s *uploadStub) handler(t *testing.T, keep func(i int) int) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if srvURL == "" {
-			srvURL = "http://" + r.Host
-		}
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/upload/files":
 			q := r.URL.Query()
@@ -100,43 +117,64 @@ func uploadServer(t *testing.T, puts *[]putRec, mu *sync.Mutex, ack func(i int, 
 			if !strings.Contains(string(b), `"parents":["fold"]`) || !strings.Contains(string(b), `"name":"lumina-x.zip"`) {
 				t.Errorf("metadata %s", b)
 			}
-			w.Header().Set("Location", srvURL+"/session/1")
-		case r.Method == http.MethodPut && r.URL.Path == "/session/1":
+			w.Header().Set("Location", "http://"+r.Host+sessionPath)
+		case r.Method == http.MethodPut && r.URL.Path == sessionPath:
 			b, _ := io.ReadAll(r.Body)
-			mu.Lock()
-			*puts = append(*puts, putRec{r.Header.Get("Content-Range"), r.Header.Get("Authorization"), len(b)})
-			i := len(*puts) - 1
-			mu.Unlock()
 			rng := r.Header.Get("Content-Range")
-			if strings.HasSuffix(rng, "/*") && !strings.HasPrefix(rng, "bytes */") {
-				if h := ack(i, rng); h != "" {
-					w.Header().Set("Range", h)
-				}
-				w.WriteHeader(308)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.puts = append(s.puts, putRec{rng, r.Header.Get("Authorization"), len(b)})
+			if len(b) > 0 && !strings.HasPrefix(rng, "bytes "+strconv.Itoa(len(s.kept))+"-") {
+				t.Errorf("chunk %q does not start at stored offset %d", rng, len(s.kept))
+			}
+			final := !strings.HasSuffix(rng, "/*")
+			n := keep(len(s.puts) - 1)
+			if n < 0 {
+				n = len(b)
+			}
+			s.kept = append(s.kept, b[:n]...)
+			if final && n == len(b) {
+				_, _ = io.WriteString(w, `{"id":"file1","size":"`+strconv.Itoa(len(s.kept))+`"}`)
 				return
 			}
-			total := rng[strings.LastIndex(rng, "/")+1:]
-			_, _ = io.WriteString(w, `{"id":"file1","size":"`+total+`"}`)
+			if len(s.kept) > 0 {
+				w.Header().Set("Range", "bytes=0-"+strconv.Itoa(len(s.kept)-1))
+			}
+			w.WriteHeader(308)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL)
 		}
 	})
 }
 
-func TestUploadZipInChunks(t *testing.T) {
-	var puts []putRec
-	var mu sync.Mutex
-	c, _ := newClient(t, uploadServer(t, &puts, &mu, func(i int, rng string) string {
-		return "bytes=0-" + strconv.Itoa((i+1)*ChunkSize-1)
-	}))
-	data := bytes.Repeat([]byte{7}, 2*ChunkSize+5)
+// patterned returns n bytes whose period (251) does not divide any chunk or
+// resume offset, so a shifted or stale copy cannot compare equal.
+func patterned(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i % 251)
+	}
+	return b
+}
+
+func upload(t *testing.T, keep func(int) int, data []byte) (*uploadStub, string, int64, error) {
+	t.Helper()
+	s := &uploadStub{}
+	c, _ := newClient(t, s.handler(t, keep))
 	id, size, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", bytes.NewReader(data))
+	return s, id, size, err
+}
+
+func TestUploadZipInChunks(t *testing.T) {
+	data := patterned(2*ChunkSize + 5)
+	s, id, size, err := upload(t, keepAll, data)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if id != "file1" || size != int64(len(data)) {
 		t.Fatalf("id=%q size=%d", id, size)
 	}
+	puts, kept := s.snapshot()
 	want := []string{"bytes 0-8388607/*", "bytes 8388608-16777215/*", "bytes 16777216-16777220/16777221"}
 	if len(puts) != 3 {
 		t.Fatalf("puts: %+v", puts)
@@ -149,13 +187,15 @@ func TestUploadZipInChunks(t *testing.T) {
 	if puts[2].n != 5 {
 		t.Errorf("final chunk len %d", puts[2].n)
 	}
+	if !bytes.Equal(kept, data) {
+		t.Error("stored bytes differ from the input")
+	}
 }
 
 func TestUploadZipRefreshesTheTokenPerChunk(t *testing.T) {
-	var puts []putRec
-	var mu sync.Mutex
-	c, tokens := newClient(t, uploadServer(t, &puts, &mu, func(int, string) string { return "" }))
-	data := bytes.Repeat([]byte{1}, 2*ChunkSize+5)
+	s := &uploadStub{}
+	c, tokens := newClient(t, s.handler(t, keepAll))
+	data := patterned(2*ChunkSize + 5)
 	if _, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +203,7 @@ func TestUploadZipRefreshesTheTokenPerChunk(t *testing.T) {
 	if got := atomic.LoadInt32(tokens); got != 4 {
 		t.Fatalf("Token called %d times, want 4", got)
 	}
+	puts, _ := s.snapshot()
 	seen := map[string]bool{}
 	for _, p := range puts {
 		seen[p.auth] = true
@@ -173,57 +214,147 @@ func TestUploadZipRefreshesTheTokenPerChunk(t *testing.T) {
 }
 
 func TestUploadZipEmptyInput(t *testing.T) {
-	var puts []putRec
-	var mu sync.Mutex
-	c, _ := newClient(t, uploadServer(t, &puts, &mu, func(int, string) string { return "" }))
-	id, size, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", bytes.NewReader(nil))
+	s, id, size, err := upload(t, keepAll, nil)
 	if err != nil || id != "file1" || size != 0 {
 		t.Fatalf("id=%q size=%d err=%v", id, size, err)
 	}
+	puts, _ := s.snapshot()
 	if len(puts) != 1 || puts[0].rng != "bytes */0" || puts[0].n != 0 {
 		t.Fatalf("puts %+v", puts)
 	}
 }
 
 func TestUploadZipExactChunkMultipleIsFinalOnLastChunk(t *testing.T) {
-	var puts []putRec
-	var mu sync.Mutex
-	c, _ := newClient(t, uploadServer(t, &puts, &mu, func(int, string) string { return "" }))
-	data := make([]byte, ChunkSize)
-	if _, size, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", bytes.NewReader(data)); err != nil || size != ChunkSize {
+	data := patterned(ChunkSize)
+	s, _, size, err := upload(t, keepAll, data)
+	if err != nil || size != ChunkSize {
 		t.Fatalf("size=%d err=%v", size, err)
 	}
+	puts, _ := s.snapshot()
 	if len(puts) != 1 || puts[0].rng != "bytes 0-8388607/8388608" {
 		t.Fatalf("puts %+v", puts)
 	}
 }
 
 func TestUploadZipResendsWhenServerKeptFewerBytes(t *testing.T) {
-	var puts []putRec
-	var mu sync.Mutex
-	const kept = 256 * 1024
-	c, _ := newClient(t, uploadServer(t, &puts, &mu, func(i int, rng string) string {
+	const partial = 256 * 1024
+	data := patterned(ChunkSize + 10)
+	s, _, size, err := upload(t, func(i int) int {
 		if i == 0 {
-			return "bytes=0-" + strconv.Itoa(kept-1) // only 256 KiB of the first chunk
+			return partial // only 256 KiB of the first chunk
 		}
-		return ""
-	}))
-	data := make([]byte, ChunkSize+10)
-	for i := range data {
-		data[i] = byte(i * 31)
-	}
-	_, size, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", bytes.NewReader(data))
+		return -1
+	}, data)
 	if err != nil || size != int64(len(data)) {
 		t.Fatalf("size=%d err=%v", size, err)
 	}
-	// Second PUT must resume at the first byte the server did not keep.
-	if len(puts) < 2 || !strings.HasPrefix(puts[1].rng, "bytes 262144-") {
-		t.Fatalf("puts %+v", puts)
-	}
 	// The unacknowledged tail plus the read-ahead bytes go out as the final chunk.
-	last := puts[len(puts)-1]
-	if len(puts) != 2 || last.rng != "bytes 262144-"+strconv.Itoa(len(data)-1)+"/"+strconv.Itoa(len(data)) || last.n != len(data)-kept {
-		t.Errorf("last %+v", last)
+	puts, kept := s.snapshot()
+	want := "bytes 262144-" + strconv.Itoa(len(data)-1) + "/" + strconv.Itoa(len(data))
+	if len(puts) != 2 || puts[1].rng != want || puts[1].n != len(data)-partial {
+		t.Errorf("puts %+v", puts)
+	}
+	if !bytes.Equal(kept, data) {
+		t.Error("stored bytes differ from the input")
+	}
+}
+
+func TestUploadZipResendsAChunkAnsweredWithoutRange(t *testing.T) {
+	data := patterned(ChunkSize + 10)
+	s, _, size, err := upload(t, func(i int) int {
+		if i == 0 {
+			return 0 // nothing stored: the 308 has no Range
+		}
+		return -1
+	}, data)
+	if err != nil || size != int64(len(data)) {
+		t.Fatalf("size=%d err=%v", size, err)
+	}
+	puts, kept := s.snapshot()
+	if len(puts) != 3 || puts[0].rng != "bytes 0-8388607/*" || puts[1].rng != puts[0].rng {
+		t.Errorf("puts %+v", puts)
+	}
+	if !bytes.Equal(kept, data) {
+		t.Error("stored bytes differ from the input")
+	}
+}
+
+func TestUploadZipGivesUpWhenNothingIsEverKept(t *testing.T) {
+	for name, n := range map[string]int{"empty": 0, "final": 10, "non-final": ChunkSize + 10} {
+		t.Run(name, func(t *testing.T) {
+			// The empty upload completes on any 2xx, so answer it with 308 here.
+			var puts int32
+			stub := (&uploadStub{}).handler(t, keepAll)
+			c, _ := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					atomic.AddInt32(&puts, 1)
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.WriteHeader(308)
+					return
+				}
+				stub.ServeHTTP(w, r)
+			}))
+			_, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", bytes.NewReader(patterned(n)))
+			if err == nil || !strings.Contains(err.Error(), "no progress") {
+				t.Fatalf("err=%v", err)
+			}
+			if got := atomic.LoadInt32(&puts); got != maxStalls {
+				t.Errorf("%d PUTs, want %d", got, maxStalls)
+			}
+		})
+	}
+}
+
+// onChunkPut serves the session request and hands chunk PUTs to put.
+func onChunkPut(t *testing.T, put http.HandlerFunc) *Client {
+	t.Helper()
+	stub := (&uploadStub{}).handler(t, keepAll)
+	c, _ := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			put(w, r)
+			return
+		}
+		stub.ServeHTTP(w, r)
+	}))
+	return c
+}
+
+func TestUploadZipDroppedConnectionDoesNotLeakTheSessionURL(t *testing.T) {
+	c := onChunkPut(t, func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	})
+	_, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", strings.NewReader("x"))
+	if err == nil || strings.Contains(err.Error(), "SECRETSESSION") || strings.Contains(err.Error(), "/session") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestUploadZipCancelledStaysContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := onChunkPut(t, func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		cancel()
+		<-r.Context().Done()
+	})
+	_, _, err := c.UploadZip(ctx, "fold", "lumina-x.zip", strings.NewReader("x"))
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "SECRETSESSION") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestUploadZipMalformedSessionURLDoesNotLeak(t *testing.T) {
+	c, _ := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://%zz/session/SECRETSESSION")
+	}))
+	_, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", strings.NewReader("x"))
+	if err == nil || strings.Contains(err.Error(), "SECRETSESSION") || strings.Contains(err.Error(), "%zz") {
+		t.Fatalf("err=%v", err)
 	}
 }
 
