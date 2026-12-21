@@ -274,7 +274,8 @@ func (q *Queries) ExportConversations(ctx context.Context, arg ExportConversatio
 
 const exportMemories = `-- name: ExportMemories :many
 SELECT id, content, tags, created_at, kind, review_state, space_id, origin_kind, origin_provider,
-       origin_conversation_message_id, source_vault_file_id, updated_at
+       origin_conversation_message_id, source_vault_file_id, updated_at, lat, lng, accuracy_m, place_name,
+       origin_model, origin_source_id, last_reviewed_at, next_review_at, review_count, resurface_muted
 FROM memories
 WHERE tenant_id = $1 AND ($4::timestamptz IS NULL OR created_at >= $4::timestamptz)
 ORDER BY created_at ASC, id ASC
@@ -301,6 +302,16 @@ type ExportMemoriesRow struct {
 	OriginConversationMessageID *uuid.UUID
 	SourceVaultFileID           *uuid.UUID
 	UpdatedAt                   *time.Time
+	Lat                         *float64
+	Lng                         *float64
+	AccuracyM                   *float64
+	PlaceName                   *string
+	OriginModel                 *string
+	OriginSourceID              *string
+	LastReviewedAt              *time.Time
+	NextReviewAt                *time.Time
+	ReviewCount                 int64
+	ResurfaceMuted              bool
 }
 
 func (q *Queries) ExportMemories(ctx context.Context, arg ExportMemoriesParams) ([]ExportMemoriesRow, error) {
@@ -330,6 +341,16 @@ func (q *Queries) ExportMemories(ctx context.Context, arg ExportMemoriesParams) 
 			&i.OriginConversationMessageID,
 			&i.SourceVaultFileID,
 			&i.UpdatedAt,
+			&i.Lat,
+			&i.Lng,
+			&i.AccuracyM,
+			&i.PlaceName,
+			&i.OriginModel,
+			&i.OriginSourceID,
+			&i.LastReviewedAt,
+			&i.NextReviewAt,
+			&i.ReviewCount,
+			&i.ResurfaceMuted,
 		); err != nil {
 			return nil, err
 		}

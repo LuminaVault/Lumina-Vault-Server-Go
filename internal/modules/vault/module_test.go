@@ -27,6 +27,7 @@ import (
 	"lumina/internal/vaultpaths"
 	"lumina/internal/wire"
 	"lumina/parity/scenario"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1005,6 +1006,22 @@ func TestVaultExport(t *testing.T) {
 		require.Contains(t, exportReadme(now), "export_version: 2\nexported_at: 2026-12-21T12:00:00Z\n")
 	})
 
+	t.Run("export with a team vault id is still the personal vault", func(t *testing.T) {
+		editor, viewer := v.user("pro"), v.user("pro")
+		team := v.teamVault(editor, viewer)
+		mine := v.upload(editor, "mine.md", "personal")
+		up := v.do(editor, http.MethodPost, "/v1/vault/files?path=team-only.md",
+			map[string]string{"Content-Type": "text/markdown", "X-Vault-ID": team.String()}, []byte("team"))
+		require.Equal(t, http.StatusOK, up.code, string(up.body))
+		r := v.do(editor, http.MethodGet, "/v1/vault/export", map[string]string{"X-Vault-ID": team.String()}, nil)
+		require.Equal(t, http.StatusOK, r.code, string(r.body))
+		names := zipNames(t, r.body)
+		require.Equal(t, "personal", names["raw/"+mine])
+		for name := range names {
+			require.NotContains(t, name, "team-only", name)
+		}
+	})
+
 	t.Run("memories page past one page and keep their order", func(t *testing.T) {
 		u := v.user("pro")
 		ctx := context.Background()
@@ -1072,13 +1089,20 @@ func TestEncodeExportMemory(t *testing.T) {
 	file := uuid.MustParse("f11e0000-0000-4000-8000-000000000003")
 	space := uuid.MustParse("5bace000-0000-4000-8000-000000000004")
 	updated := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+	model, source, place := "claude-haiku-5-5", "src-1", "Lisboa"
+	lat, lng, acc := 38.7223, -9.1393, 12.5
+	reviewed, next := time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
 	full := db.ExportMemoriesRow{
 		ID: id, Content: "c", CreatedAt: &at, Tags: []string{"x"}, Kind: &kind, ReviewState: "auto", SpaceID: &space,
 		OriginKind: "chat", OriginProvider: &provider, OriginConversationMessageID: &msg, SourceVaultFileID: &file, UpdatedAt: &updated,
+		Lat: &lat, Lng: &lng, AccuracyM: &acc, PlaceName: &place, OriginModel: &model, OriginSourceID: &source,
+		LastReviewedAt: &reviewed, NextReviewAt: &next, ReviewCount: 3, ResurfaceMuted: true,
 	}
 	require.Equal(t,
-		`{"content":"c","createdAt":"2026-01-02T03:04:05Z","id":"A11CE000-0000-4000-8000-000000000001","kind":"decision","originConversationMessageId":"B0B00000-0000-4000-8000-000000000002","originKind":"chat","originProvider":"anthropic","reviewState":"auto","sourceVaultFileId":"F11E0000-0000-4000-8000-000000000003","spaceId":"5BACE000-0000-4000-8000-000000000004","tags":["x"],"updatedAt":"2026-01-03T00:00:00Z"}`,
+		`{"accuracyM":12.5,"content":"c","createdAt":"2026-01-02T03:04:05Z","id":"A11CE000-0000-4000-8000-000000000001","kind":"decision","lastReviewedAt":"2026-01-04T00:00:00Z","lat":38.7223,"lng":-9.1393,"nextReviewAt":"2026-01-05T00:00:00Z","originConversationMessageId":"B0B00000-0000-4000-8000-000000000002","originKind":"chat","originModel":"claude-haiku-5-5","originProvider":"anthropic","originSourceId":"src-1","placeName":"Lisboa","resurfaceMuted":true,"reviewCount":3,"reviewState":"auto","sourceVaultFileId":"F11E0000-0000-4000-8000-000000000003","spaceId":"5BACE000-0000-4000-8000-000000000004","tags":["x"],"updatedAt":"2026-01-03T00:00:00Z"}`,
 		encodeExportMemory(full))
+	nan := math.NaN()
+	require.Equal(t, `{"content":"","id":"A11CE000-0000-4000-8000-000000000001"}`, encodeExportMemory(db.ExportMemoriesRow{ID: id, Lat: &nan}))
 	require.Equal(t, `{"content":"","id":"A11CE000-0000-4000-8000-000000000001"}`, encodeExportMemory(db.ExportMemoriesRow{ID: id}))
 	require.Equal(t, `{"content":"","id":"A11CE000-0000-4000-8000-000000000001","tags":[]}`, encodeExportMemory(db.ExportMemoriesRow{ID: id, Tags: []string{}}))
 }

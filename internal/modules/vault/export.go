@@ -14,6 +14,7 @@ import (
 	"lumina/internal/soul"
 	"lumina/internal/vaultfiles"
 	"lumina/internal/wire"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -206,17 +207,36 @@ func sinceParam(since *time.Time) pgtype.Timestamptz {
 
 // encodeExportMemory writes one memory as Swift's JSONEncoder would with
 // sortedKeys, withoutEscapingSlashes and iso8601 dates. Export v2 adds every
-// memory field past Swift's four; nil and empty values are left out.
+// memory field past Swift's four, so leaving takes all of it (place included);
+// nil, empty, zero and false values, and a non-finite coordinate, are left out.
 func encodeExportMemory(row db.ExportMemoriesRow) string {
 	var b strings.Builder
-	b.WriteString(`{"content":`)
+	b.WriteString(`{`)
+	writeExportFloat(&b, "accuracyM", row.AccuracyM)
+	if b.Len() > 1 {
+		b.WriteByte(',')
+	}
+	b.WriteString(`"content":`)
 	writeSwiftJSONString(&b, row.Content)
 	writeExportTime(&b, "createdAt", row.CreatedAt)
 	b.WriteString(`,"id":"` + ids.Upper(row.ID) + `"`)
 	writeExportString(&b, "kind", derefString(row.Kind))
+	writeExportTime(&b, "lastReviewedAt", row.LastReviewedAt)
+	writeExportFloat(&b, "lat", row.Lat)
+	writeExportFloat(&b, "lng", row.Lng)
+	writeExportTime(&b, "nextReviewAt", row.NextReviewAt)
 	writeExportUUID(&b, "originConversationMessageId", row.OriginConversationMessageID)
 	writeExportString(&b, "originKind", row.OriginKind)
+	writeExportString(&b, "originModel", derefString(row.OriginModel))
 	writeExportString(&b, "originProvider", derefString(row.OriginProvider))
+	writeExportString(&b, "originSourceId", derefString(row.OriginSourceID))
+	writeExportString(&b, "placeName", derefString(row.PlaceName))
+	if row.ResurfaceMuted {
+		b.WriteString(`,"resurfaceMuted":true`)
+	}
+	if row.ReviewCount != 0 {
+		b.WriteString(`,"reviewCount":` + strconv.FormatInt(row.ReviewCount, 10))
+	}
 	writeExportString(&b, "reviewState", row.ReviewState)
 	writeExportUUID(&b, "sourceVaultFileId", row.SourceVaultFileID)
 	writeExportUUID(&b, "spaceId", row.SpaceID)
@@ -233,6 +253,18 @@ func encodeExportMemory(row db.ExportMemoriesRow) string {
 	writeExportTime(&b, "updatedAt", row.UpdatedAt)
 	b.WriteByte('}')
 	return b.String()
+}
+
+// writeExportFloat writes a coordinate as a JSON number. It writes no leading
+// comma for the object's first key, which only accuracyM can be.
+func writeExportFloat(b *strings.Builder, key string, f *float64) {
+	if f == nil || math.IsNaN(*f) || math.IsInf(*f, 0) {
+		return
+	}
+	if b.Len() > 1 {
+		b.WriteByte(',')
+	}
+	b.WriteString(`"` + key + `":` + strconv.FormatFloat(*f, 'g', -1, 64))
 }
 
 func derefString(s *string) string {

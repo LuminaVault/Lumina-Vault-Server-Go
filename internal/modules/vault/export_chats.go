@@ -197,10 +197,10 @@ func exportReadme(exportedAt time.Time) string {
 	return "# Lumina export\n\n" +
 		"export_version: 2\n" +
 		"exported_at: " + exportISO(exportedAt) + "\n\n" +
-		"- SOUL.md: your agent's personality file.\n" +
+		"- SOUL.md: your agent's personality file (an identity summary if you never made one).\n" +
 		"- memories.json: every memory, with its kind, origin and review state.\n" +
 		"- conversations/: one markdown file per chat, with your messages and the assistant's replies. System prompts and tool calls are left out.\n" +
 		"- agent-rooms/: one markdown file per agent room.\n" +
 		"- raw/: your vault files, as stored.\n\n" +
-		"Not included: team vaults, and files kept on the Hermes agent's own disk.\n"
+		"Not included: files and memories of team vaults (your chats in them are included), and files kept on the Hermes agent's own disk.\n"
 }

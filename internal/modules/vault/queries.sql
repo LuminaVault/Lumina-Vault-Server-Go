@@ -31,7 +31,8 @@ LIMIT $2;
 
 -- name: ExportMemories :many
 SELECT id, content, tags, created_at, kind, review_state, space_id, origin_kind, origin_provider,
-       origin_conversation_message_id, source_vault_file_id, updated_at
+       origin_conversation_message_id, source_vault_file_id, updated_at, lat, lng, accuracy_m, place_name,
+       origin_model, origin_source_id, last_reviewed_at, next_review_at, review_count, resurface_muted
 FROM memories
 WHERE tenant_id = $1 AND (sqlc.narg('since')::timestamptz IS NULL OR created_at >= sqlc.narg('since')::timestamptz)
 ORDER BY created_at ASC, id ASC
