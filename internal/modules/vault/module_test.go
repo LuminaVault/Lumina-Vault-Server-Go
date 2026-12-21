@@ -148,6 +148,76 @@ func (v env) list(user uuid.UUID, query string) fileListResponse {
 	return out
 }
 
+// chatMsg is one conversation_messages row for chat. A nil id gets a new one.
+type chatMsg struct {
+	id      uuid.UUID
+	role    string
+	content string
+	at      time.Time
+}
+
+// chat inserts a conversation and its messages, in the order given.
+func (v env) chat(tenant uuid.UUID, title string, space *uuid.UUID, created time.Time, msgs ...chatMsg) uuid.UUID {
+	v.t.Helper()
+	ctx := context.Background()
+	id := uuid.New()
+	_, err := v.pool.Exec(ctx, `INSERT INTO conversations (id, tenant_id, title, space_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $5)`, id, tenant, title, space, created)
+	require.NoError(v.t, err)
+	for _, m := range msgs {
+		if m.id == uuid.Nil {
+			m.id = uuid.New()
+		}
+		_, err := v.pool.Exec(ctx, `INSERT INTO conversation_messages (id, conversation_id, role, content, created_at)
+			VALUES ($1, $2, $3, $4, $5)`, m.id, id, m.role, m.content, m.at)
+		require.NoError(v.t, err)
+	}
+	return id
+}
+
+// roomMsg is one agent_room_messages row. member indexes room's members; -1 is none.
+type roomMsg struct {
+	kind   string
+	member int
+	body   string
+	at     *time.Time
+}
+
+// room inserts an agent room, its members (display name, handle pairs) and messages.
+func (v env) room(tenant uuid.UUID, title string, created time.Time, members [][2]string, msgs ...roomMsg) uuid.UUID {
+	v.t.Helper()
+	ctx := context.Background()
+	id := uuid.New()
+	_, err := v.pool.Exec(ctx, `INSERT INTO agent_rooms (id, tenant_id, title, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)`,
+		id, tenant, title, created)
+	require.NoError(v.t, err)
+	memberIDs := make([]uuid.UUID, len(members))
+	for i, mem := range members {
+		memberIDs[i] = uuid.New()
+		_, err := v.pool.Exec(ctx, `INSERT INTO agent_room_members (id, room_id, instance_id, handle, display_name, respond_mode, created_at)
+			VALUES ($1, $2, 'i', $3, $4, 'mention', $5)`, memberIDs[i], id, mem[1], mem[0], created)
+		require.NoError(v.t, err)
+	}
+	for _, m := range msgs {
+		var member *uuid.UUID
+		if m.member >= 0 {
+			member = &memberIDs[m.member]
+		}
+		_, err := v.pool.Exec(ctx, `INSERT INTO agent_room_messages (id, room_id, author_kind, member_id, body, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6)`, uuid.New(), id, m.kind, member, m.body, m.at)
+		require.NoError(v.t, err)
+	}
+	return id
+}
+
+// fixClock pins the module's clock for one subtest.
+func (v env) fixClock(t *testing.T, at time.Time) {
+	t.Helper()
+	old := v.module.now
+	v.module.now = func() time.Time { return at }
+	t.Cleanup(func() { v.module.now = old })
+}
+
 func (v env) space(tenant uuid.UUID, slug string) uuid.UUID {
 	v.t.Helper()
 	id := uuid.New()
@@ -796,6 +866,143 @@ func TestVaultExport(t *testing.T) {
 		require.Equal(t, "fact", rows[0]["kind"])
 		require.Equal(t, "chat", rows[0]["originKind"])
 		require.Equal(t, "auto", rows[0]["reviewState"])
+	})
+
+	t.Run("a chat is one markdown file with its user and assistant turns", func(t *testing.T) {
+		u := v.user("pro")
+		now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+		v.fixClock(t, now)
+		t0 := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+		id := v.chat(u, `Trip "plan"`, nil, t0,
+			chatMsg{role: "user", content: "hi", at: t0},
+			chatMsg{role: "system", content: "secret prompt", at: t0.Add(time.Second)},
+			chatMsg{role: "tool", content: `{"x":1}`, at: t0.Add(2 * time.Second)},
+			chatMsg{role: "assistant", content: "hello", at: t0.Add(3 * time.Second)})
+		names := zipNames(t, exportOf(u, "").body)
+		want := "---\nid: \"" + strings.ToUpper(id.String()) + "\"\ntitle: \"Trip \\\"plan\\\"\"\n" +
+			"created_at: \"2026-03-01T09:00:00Z\"\nexported_at: \"2026-12-21T12:00:00Z\"\n---\n\n" +
+			"### user · 2026-03-01T09:00:00Z\n\nhi\n\n### assistant · 2026-03-01T09:00:03Z\n\nhello\n\n"
+		require.Equal(t, want, names[chatEntryName("conversations", &t0, `Trip "plan"`, id)])
+		for name, content := range names {
+			require.NotContains(t, content, "secret prompt", name)
+			require.NotContains(t, content, `{"x":1}`, name)
+		}
+	})
+
+	t.Run("a chat in a space names it", func(t *testing.T) {
+		u := v.user("pro")
+		sp := v.space(u, "trips")
+		at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		id := v.chat(u, "In a space", &sp, at, chatMsg{role: "user", content: "x", at: at})
+		names := zipNames(t, exportOf(u, "").body)
+		require.Contains(t, names[chatEntryName("conversations", &at, "In a space", id)], "space_id: \""+strings.ToUpper(sp.String())+"\"\n")
+	})
+
+	t.Run("two chats with one title and day get two files", func(t *testing.T) {
+		u := v.user("pro")
+		at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		a := v.chat(u, "Same", nil, at, chatMsg{role: "user", content: "a", at: at})
+		b := v.chat(u, "Same", nil, at, chatMsg{role: "user", content: "b", at: at})
+		names := zipNames(t, exportOf(u, "").body)
+		require.Contains(t, names[chatEntryName("conversations", &at, "Same", a)], "\n\na\n\n")
+		require.Contains(t, names[chatEntryName("conversations", &at, "Same", b)], "\n\nb\n\n")
+	})
+
+	t.Run("another user's chats are not exported", func(t *testing.T) {
+		a, b := v.user("pro"), v.user("pro")
+		at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		v.chat(b, "Theirs", nil, at, chatMsg{role: "user", content: "private to b", at: at})
+		for name, content := range zipNames(t, exportOf(a, "").body) {
+			require.False(t, strings.HasPrefix(name, "conversations/"), name)
+			require.NotContains(t, content, "private to b")
+		}
+	})
+
+	t.Run("since keeps a whole chat that has a newer message and drops a quiet one", func(t *testing.T) {
+		u := v.user("pro")
+		jan, mar := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		x := v.chat(u, "Busy", nil, jan, chatMsg{role: "user", content: "old turn", at: jan}, chatMsg{role: "assistant", content: "new turn", at: mar})
+		y := v.chat(u, "Quiet", nil, jan, chatMsg{role: "user", content: "quiet", at: jan})
+		names := zipNames(t, exportOf(u, "?since=2026-02-01T00:00:00Z").body)
+		busy := names[chatEntryName("conversations", &jan, "Busy", x)]
+		require.Contains(t, busy, "old turn")
+		require.Contains(t, busy, "new turn")
+		require.NotContains(t, names, chatEntryName("conversations", &jan, "Quiet", y))
+	})
+
+	t.Run("a question and its answer with one timestamp keep their order", func(t *testing.T) {
+		u := v.user("pro")
+		at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		id := v.chat(u, "Tie", nil, at,
+			chatMsg{id: uuid.MustParse("00000000-0000-4000-8000-000000000001"), role: "assistant", content: "the answer", at: at},
+			chatMsg{id: uuid.MustParse("ffffffff-0000-4000-8000-000000000001"), role: "user", content: "the question", at: at})
+		file := zipNames(t, exportOf(u, "").body)[chatEntryName("conversations", &at, "Tie", id)]
+		require.Less(t, strings.Index(file, "the question"), strings.Index(file, "the answer"))
+	})
+
+	t.Run("messages page past one page and keep their order", func(t *testing.T) {
+		u := v.user("pro")
+		at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		msgs := make([]chatMsg, exportMessagePageSize+1)
+		for i := range msgs {
+			msgs[i] = chatMsg{role: "user", content: fmt.Sprintf("m%d", i), at: at.Add(time.Duration(i) * time.Second)}
+		}
+		id := v.chat(u, "Long", nil, at, msgs...)
+		file := zipNames(t, exportOf(u, "").body)[chatEntryName("conversations", &at, "Long", id)]
+		require.Equal(t, exportMessagePageSize+1, strings.Count(file, "### user · "))
+		require.True(t, strings.HasSuffix(file, fmt.Sprintf("\n\nm%d\n\n", exportMessagePageSize)))
+	})
+
+	t.Run("an agent room is one markdown file", func(t *testing.T) {
+		u := v.user("pro")
+		now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+		v.fixClock(t, now)
+		t0 := time.Date(2026, 4, 1, 8, 0, 0, 0, time.UTC)
+		t1, t2, t3 := t0.Add(time.Second), t0.Add(2*time.Second), t0.Add(3*time.Second)
+		id := v.room(u, "Research", t0, [][2]string{{"Scout", "scout"}},
+			roomMsg{kind: "human", member: -1, body: "go", at: &t0},
+			roomMsg{kind: "agent", member: 0, body: "done", at: &t1},
+			roomMsg{kind: "system", member: -1, body: "budget hit", at: &t2},
+			roomMsg{kind: "agent", member: -1, body: "orphan", at: &t3})
+		want := "---\nid: \"" + strings.ToUpper(id.String()) + "\"\ntitle: \"Research\"\n" +
+			"created_at: \"2026-04-01T08:00:00Z\"\nexported_at: \"2026-12-21T12:00:00Z\"\n---\n\n" +
+			"### you · 2026-04-01T08:00:00Z\n\ngo\n\n### Scout (@scout) · 2026-04-01T08:00:01Z\n\ndone\n\n" +
+			"### agent · 2026-04-01T08:00:03Z\n\norphan\n\n"
+		names := zipNames(t, exportOf(u, "").body)
+		require.Equal(t, want, names[chatEntryName("agent-rooms", &t0, "Research", id)])
+		for name, content := range names {
+			require.NotContains(t, content, "budget hit", name)
+		}
+	})
+
+	t.Run("a room message with no time has a heading without one", func(t *testing.T) {
+		u := v.user("pro")
+		t0 := time.Date(2026, 4, 1, 8, 0, 0, 0, time.UTC)
+		id := v.room(u, "Undated", t0, nil, roomMsg{kind: "human", member: -1, body: "when?"})
+		file := zipNames(t, exportOf(u, "").body)[chatEntryName("agent-rooms", &t0, "Undated", id)]
+		require.Contains(t, file, "### you\n\nwhen?\n\n")
+	})
+
+	t.Run("another user's rooms are not exported", func(t *testing.T) {
+		a, b := v.user("pro"), v.user("pro")
+		t0 := time.Date(2026, 4, 1, 8, 0, 0, 0, time.UTC)
+		v.room(b, "Theirs", t0, nil, roomMsg{kind: "human", member: -1, body: "room of b", at: &t0})
+		for name, content := range zipNames(t, exportOf(a, "").body) {
+			require.False(t, strings.HasPrefix(name, "agent-rooms/"), name)
+			require.NotContains(t, content, "room of b")
+		}
+	})
+
+	t.Run("the archive starts with a README", func(t *testing.T) {
+		u := v.user("pro")
+		now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+		v.fixClock(t, now)
+		body := exportOf(u, "").body
+		r, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+		require.NoError(t, err)
+		require.Equal(t, "README.md", r.File[0].Name)
+		require.Equal(t, exportReadme(now), zipNames(t, body)["README.md"])
+		require.Contains(t, exportReadme(now), "export_version: 2\nexported_at: 2026-12-21T12:00:00Z\n")
 	})
 
 	t.Run("memories page past one page and keep their order", func(t *testing.T) {

@@ -76,6 +76,202 @@ func (q *Queries) DanglingLinks(ctx context.Context, tenantID uuid.UUID) ([]Dang
 	return items, nil
 }
 
+const exportAgentRoomMessages = `-- name: ExportAgentRoomMessages :many
+SELECT m.author_kind, mem.display_name, mem.handle, m.body, m.created_at
+FROM agent_room_messages m
+LEFT JOIN agent_room_members mem ON mem.id = m.member_id
+WHERE m.room_id = $1 AND m.author_kind IN ('human', 'agent')
+ORDER BY m.created_at ASC NULLS FIRST, m.id ASC
+OFFSET $2 LIMIT $3
+`
+
+type ExportAgentRoomMessagesParams struct {
+	RoomID uuid.UUID
+	Offset int32
+	Limit  int32
+}
+
+type ExportAgentRoomMessagesRow struct {
+	AuthorKind  string
+	DisplayName *string
+	Handle      *string
+	Body        string
+	CreatedAt   *time.Time
+}
+
+// The human's and the agents' messages, each agent's with its member's name.
+func (q *Queries) ExportAgentRoomMessages(ctx context.Context, arg ExportAgentRoomMessagesParams) ([]ExportAgentRoomMessagesRow, error) {
+	rows, err := q.db.Query(ctx, exportAgentRoomMessages, arg.RoomID, arg.Offset, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ExportAgentRoomMessagesRow
+	for rows.Next() {
+		var i ExportAgentRoomMessagesRow
+		if err := rows.Scan(
+			&i.AuthorKind,
+			&i.DisplayName,
+			&i.Handle,
+			&i.Body,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const exportAgentRooms = `-- name: ExportAgentRooms :many
+SELECT id, title, created_at FROM agent_rooms r
+WHERE tenant_id = $1
+  AND ($4::timestamptz IS NULL OR EXISTS (
+      SELECT 1 FROM agent_room_messages m
+      WHERE m.room_id = r.id AND m.created_at >= $4::timestamptz))
+ORDER BY created_at ASC NULLS FIRST, id ASC
+OFFSET $2 LIMIT $3
+`
+
+type ExportAgentRoomsParams struct {
+	TenantID uuid.UUID
+	Offset   int32
+	Limit    int32
+	Since    pgtype.Timestamptz
+}
+
+type ExportAgentRoomsRow struct {
+	ID        uuid.UUID
+	Title     string
+	CreatedAt *time.Time
+}
+
+// Export v2: the tenant's agent rooms, with since as for chats.
+func (q *Queries) ExportAgentRooms(ctx context.Context, arg ExportAgentRoomsParams) ([]ExportAgentRoomsRow, error) {
+	rows, err := q.db.Query(ctx, exportAgentRooms,
+		arg.TenantID,
+		arg.Offset,
+		arg.Limit,
+		arg.Since,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ExportAgentRoomsRow
+	for rows.Next() {
+		var i ExportAgentRoomsRow
+		if err := rows.Scan(&i.ID, &i.Title, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const exportConversationMessages = `-- name: ExportConversationMessages :many
+SELECT role, content, created_at FROM conversation_messages
+WHERE conversation_id = $1 AND role IN ('user', 'assistant')
+ORDER BY created_at ASC, CASE role WHEN 'user' THEN 0 ELSE 1 END, id ASC
+OFFSET $2 LIMIT $3
+`
+
+type ExportConversationMessagesParams struct {
+	ConversationID uuid.UUID
+	Offset         int32
+	Limit          int32
+}
+
+type ExportConversationMessagesRow struct {
+	Role      string
+	Content   string
+	CreatedAt time.Time
+}
+
+// Only the user's turns and the assistant's replies. A turn and its reply can
+// share a timestamp, so the user's comes first on a tie.
+func (q *Queries) ExportConversationMessages(ctx context.Context, arg ExportConversationMessagesParams) ([]ExportConversationMessagesRow, error) {
+	rows, err := q.db.Query(ctx, exportConversationMessages, arg.ConversationID, arg.Offset, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ExportConversationMessagesRow
+	for rows.Next() {
+		var i ExportConversationMessagesRow
+		if err := rows.Scan(&i.Role, &i.Content, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const exportConversations = `-- name: ExportConversations :many
+SELECT id, title, space_id, created_at FROM conversations c
+WHERE tenant_id = $1
+  AND ($4::timestamptz IS NULL OR EXISTS (
+      SELECT 1 FROM conversation_messages m
+      WHERE m.conversation_id = c.id AND m.created_at >= $4::timestamptz))
+ORDER BY created_at ASC, id ASC
+OFFSET $2 LIMIT $3
+`
+
+type ExportConversationsParams struct {
+	TenantID uuid.UUID
+	Offset   int32
+	Limit    int32
+	Since    pgtype.Timestamptz
+}
+
+type ExportConversationsRow struct {
+	ID        uuid.UUID
+	Title     string
+	SpaceID   *uuid.UUID
+	CreatedAt time.Time
+}
+
+// Export v2: the tenant's chats. With since, a chat with any message at or
+// after it, exported whole.
+func (q *Queries) ExportConversations(ctx context.Context, arg ExportConversationsParams) ([]ExportConversationsRow, error) {
+	rows, err := q.db.Query(ctx, exportConversations,
+		arg.TenantID,
+		arg.Offset,
+		arg.Limit,
+		arg.Since,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ExportConversationsRow
+	for rows.Next() {
+		var i ExportConversationsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.SpaceID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const exportMemories = `-- name: ExportMemories :many
 SELECT id, content, tags, created_at, kind, review_state, space_id, origin_kind, origin_provider,
        origin_conversation_message_id, source_vault_file_id, updated_at

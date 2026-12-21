@@ -28,7 +28,9 @@ import (
 )
 
 // VaultExportService: a streaming, uncompressed zip of the tenant's vault, with
-// SOUL.md and memories.json at the root and every file under raw/. Each entry uses
+// README.md, SOUL.md and memories.json at the root, the chats under
+// conversations/ and agent-rooms/ (export v2, export_chats.go) and every file
+// under raw/. Each entry uses
 // the data descriptor flag, so a file's CRC and size follow its body and only one
 // chunk is ever in memory. No zip64: over 4 GiB is an error.
 const (
@@ -81,6 +83,9 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 	exportedAt := m.now()
 	rawRoot := m.paths.Raw(user.ID)
 
+	if err := z.storedEntry("README.md", []byte(exportReadme(exportedAt)), exportedAt); err != nil {
+		return err
+	}
 	// Prefer the file on disk. Accounts older than SOULService have none, and get
 	// a manifest built here.
 	soulData, soulTime := m.soulForExport(rawRoot, user, exportedAt)
@@ -88,6 +93,12 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 		return err
 	}
 	if err := m.memoriesEntry(ctx, z, user.ID, since, exportedAt); err != nil {
+		return err
+	}
+	if err := m.conversationsEntries(ctx, z, user.ID, since, exportedAt); err != nil {
+		return err
+	}
+	if err := m.agentRoomsEntries(ctx, z, user.ID, since, exportedAt); err != nil {
 		return err
 	}
 	if vaultfiles.Exists(rawRoot) {
