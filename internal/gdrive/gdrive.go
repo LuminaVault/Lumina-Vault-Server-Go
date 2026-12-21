@@ -37,6 +37,22 @@ var (
 	ErrAuth     = errors.New("gdrive: unauthorized")
 )
 
+// StatusError is an answer with a status other than 2xx. It matches ErrNotFound,
+// ErrQuota or ErrAuth when it is one of those.
+type StatusError struct {
+	Code  int
+	cause error // nil for any other status
+}
+
+func (e *StatusError) Error() string {
+	if e.cause == nil {
+		return fmt.Sprintf("unexpected HTTP status %d", e.Code)
+	}
+	return fmt.Sprintf("%v (HTTP %d)", e.cause, e.Code)
+}
+
+func (e *StatusError) Unwrap() error { return e.cause }
+
 // quietError hides the text of its cause, which may quote server bytes or a
 // session URL, while keeping errors.Is and errors.As working.
 type quietError struct {
@@ -116,17 +132,18 @@ func (c *Client) do(ctx context.Context, hc *http.Client, op, method, u string, 
 // statusErr maps a non-2xx response to an error. It never includes Google's
 // response text. It does not close the body.
 func statusErr(op string, resp *http.Response) error {
+	e := &StatusError{Code: resp.StatusCode}
 	switch resp.StatusCode {
 	case http.StatusNotFound:
-		return fmt.Errorf("gdrive %s: %w", op, ErrNotFound)
+		e.cause = ErrNotFound
 	case http.StatusUnauthorized:
-		return fmt.Errorf("gdrive %s: %w", op, ErrAuth)
+		e.cause = ErrAuth
 	case http.StatusForbidden:
 		if isQuota(resp.Body) {
-			return fmt.Errorf("gdrive %s: %w", op, ErrQuota)
+			e.cause = ErrQuota
 		}
 	}
-	return fmt.Errorf("gdrive %s: unexpected HTTP status %d", op, resp.StatusCode)
+	return fmt.Errorf("gdrive %s: %w", op, e)
 }
 
 func isQuota(r io.Reader) bool {
@@ -177,8 +194,13 @@ func (c *Client) jsonCall(ctx context.Context, op, method, u string, body []byte
 	return nil
 }
 
-// EnsureFolder returns folderID if it still exists and is not trashed,
-// otherwise it creates a folder called name and returns the new id.
+// queryEscaper escapes a value inside single quotes in a files.list query.
+var queryEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+// EnsureFolder returns folderID if it still exists and is not trashed. If not,
+// it returns the newest folder called name that the app can see, and creates
+// one only when there is none. A lookup that fails is an error: a second folder
+// would leave the zips in the first behind.
 func (c *Client) EnsureFolder(ctx context.Context, folderID, name string) (string, error) {
 	if folderID != "" {
 		var f struct {
@@ -191,10 +213,14 @@ func (c *Client) EnsureFolder(ctx context.Context, folderID, name string) (strin
 		case err == nil && !f.Trashed:
 			return folderID, nil
 		case err == nil, errors.Is(err, ErrNotFound):
-			// gone; fall through and create
+			// gone; look for another
 		default:
 			return "", err
 		}
+	}
+	found, err := c.findFolder(ctx, name)
+	if err != nil || found != "" {
+		return found, err
 	}
 	body, err := json.Marshal(map[string]string{"name": name, "mimeType": folderMime})
 	if err != nil {
@@ -210,6 +236,31 @@ func (c *Client) EnsureFolder(ctx context.Context, folderID, name string) (strin
 		return "", errors.New("gdrive create folder: response has no id")
 	}
 	return created.ID, nil
+}
+
+// findFolder returns the id of the user's newest untrashed folder called name,
+// or "". It passes over folders others own, which could show them the zips.
+func (c *Client) findFolder(ctx context.Context, name string) (string, error) {
+	q := url.Values{}
+	q.Set("q", fmt.Sprintf("name='%s' and mimeType='%s' and trashed=false and 'me' in owners", queryEscaper.Replace(name), folderMime))
+	q.Set("orderBy", "createdTime desc")
+	q.Set("fields", "files(id,name)")
+	q.Set("pageSize", "100")
+	var out struct {
+		Files []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"files"`
+	}
+	if err := c.jsonCall(ctx, "find folder", http.MethodGet, c.base()+"/files?"+q.Encode(), nil, &out); err != nil {
+		return "", err
+	}
+	for _, f := range out.Files {
+		if f.Name == name { // the query may not tell letter case apart
+			return f.ID, nil
+		}
+	}
+	return "", nil
 }
 
 // fill reads until buf is full or r ends. Only io.EOF itself is the end: an
@@ -231,7 +282,8 @@ func fill(r io.Reader, buf []byte) (n int, eof bool, err error) {
 
 // UploadZip streams r to Drive with a resumable upload, ChunkSize bytes at a
 // time, and returns the new file's id and size. If r fails, the upload is left
-// unfinished and Drive has no file.
+// unfinished and Drive has no file. A size from Drive that isn't the number of
+// bytes sent is an error.
 func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Reader) (string, int64, error) {
 	meta, err := json.Marshal(map[string]any{"name": name, "parents": []string{folderID}, "mimeType": zipMime})
 	if err != nil {
@@ -299,10 +351,11 @@ func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Read
 			return "", 0, err
 		}
 		if done {
-			if size < 0 {
-				size = off + int64(len(chunk))
+			sent := off + int64(len(chunk))
+			if size >= 0 && size != sent {
+				return "", 0, fmt.Errorf("gdrive upload: Drive has %d bytes, %d were sent", size, sent)
 			}
-			return id, size, nil
+			return id, sent, nil
 		}
 		if acked == 0 {
 			if stalls++; stalls >= maxStalls {
@@ -367,7 +420,7 @@ func (c *Client) chunkResult(resp *http.Response, off, sent int64, final bool) (
 // ListZips lists lumina-*.zip files in folderID, newest first (one page of 100).
 func (c *Client) ListZips(ctx context.Context, folderID string) ([]File, error) {
 	q := url.Values{}
-	q.Set("q", fmt.Sprintf("'%s' in parents and name contains 'lumina-' and mimeType='%s' and trashed=false", folderID, zipMime))
+	q.Set("q", fmt.Sprintf("'%s' in parents and name contains 'lumina-' and mimeType='%s' and trashed=false", queryEscaper.Replace(folderID), zipMime))
 	q.Set("orderBy", "createdTime desc")
 	q.Set("fields", "files(id,name,createdTime)")
 	q.Set("pageSize", "100")

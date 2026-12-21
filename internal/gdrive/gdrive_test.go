@@ -56,8 +56,12 @@ func TestEnsureFolderRecreatesADeletedOne(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var body string
 			c, _ := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet {
+				if r.Method == http.MethodGet && r.URL.Path == "/drive/files/old" {
 					get(w)
+					return
+				}
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, `{"files":[]}`)
 					return
 				}
 				b, _ := io.ReadAll(r.Body)
@@ -75,6 +79,121 @@ func TestEnsureFolderRecreatesADeletedOne(t *testing.T) {
 				t.Errorf("create body %s", body)
 			}
 		})
+	}
+}
+
+type folder struct {
+	id, name string
+	trashed  bool
+}
+
+// folderDrive answers like Drive for folders, listed newest first. lookup is
+// the status of a list.
+func folderDrive(t *testing.T, folders []folder, lookup int) (c *Client, created *int32) {
+	t.Helper()
+	created = new(int32)
+	c, _ = newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, one := strings.CutPrefix(r.URL.Path, "/drive/files/")
+		switch {
+		case r.Method == http.MethodGet && one:
+			for _, f := range folders {
+				if f.id == id {
+					_, _ = fmt.Fprintf(w, `{"id":%q,"trashed":%t}`, f.id, f.trashed)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodGet:
+			q := r.URL.Query()
+			if q.Get("orderBy") != "createdTime desc" || q.Get("fields") != "files(id,name)" ||
+				!strings.Contains(q.Get("q"), "mimeType='application/vnd.google-apps.folder'") {
+				t.Errorf("query %v", q)
+			}
+			if lookup != http.StatusOK {
+				w.WriteHeader(lookup)
+				_, _ = io.WriteString(w, "SECRET google text")
+				return
+			}
+			var out []string
+			for _, f := range folders {
+				if !f.trashed || !strings.Contains(q.Get("q"), "trashed=false") {
+					out = append(out, fmt.Sprintf(`{"id":%q,"name":%q}`, f.id, f.name))
+				}
+			}
+			_, _ = io.WriteString(w, `{"files":[`+strings.Join(out, ",")+`]}`)
+		case r.Method == http.MethodPost:
+			atomic.AddInt32(created, 1)
+			_, _ = io.WriteString(w, `{"id":"new"}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+		}
+	}))
+	return c, created
+}
+
+func TestEnsureFolderLooksForAnEarlierOne(t *testing.T) {
+	const name = "Lumina Backups"
+	newest, older := folder{id: "newest", name: name}, folder{id: "older", name: name}
+	trashed, otherCase := folder{id: "bin", name: name, trashed: true}, folder{id: "case", name: "lumina backups"}
+	for _, c := range []struct {
+		name, stored string
+		folders      []folder
+		want         string
+		created      int32
+	}{
+		{"nothing stored: the newest", "", []folder{newest, older}, "newest", 0},
+		{"the stored one is gone", "deleted", []folder{newest, older}, "newest", 0},
+		{"the stored one is trashed", "bin", []folder{trashed, older}, "older", 0},
+		{"the stored one is kept though a newer exists", "older", []folder{newest, older}, "older", 0},
+		{"a trashed one is not reused", "", []folder{trashed}, "new", 1},
+		{"the name is exact", "", []folder{otherCase, older}, "older", 0},
+		{"none", "", nil, "new", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			client, created := folderDrive(t, c.folders, http.StatusOK)
+			got, err := client.EnsureFolder(context.Background(), c.stored, name)
+			if err != nil || got != c.want {
+				t.Fatalf("got %q, %v, want %q", got, err, c.want)
+			}
+			if n := atomic.LoadInt32(created); n != c.created {
+				t.Errorf("created %d folders, want %d", n, c.created)
+			}
+		})
+	}
+}
+
+func TestEnsureFolderFailedLookupCreatesNothing(t *testing.T) {
+	for _, code := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		c, created := folderDrive(t, nil, code)
+		_, err := c.EnsureFolder(context.Background(), "", "Lumina Backups")
+		if err == nil || !strings.Contains(err.Error(), "find folder") || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("%d: err=%v", code, err)
+		}
+		if atomic.LoadInt32(created) != 0 {
+			t.Errorf("%d: created a folder", code)
+		}
+	}
+}
+
+func TestQueriesEscapeTheirValues(t *testing.T) {
+	var got string
+	c, _ := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			got = r.URL.Query().Get("q")
+		}
+		_, _ = io.WriteString(w, `{"id":"new","files":[]}`)
+	}))
+	if _, err := c.EnsureFolder(context.Background(), "", `a\'b`); err != nil {
+		t.Fatal(err)
+	}
+	if want := `name='a\\\'b' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'me' in owners`; got != want {
+		t.Errorf("folder query %s, want %s", got, want)
+	}
+	if _, err := c.ListZips(context.Background(), `f\'x`); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got, `'f\\\'x' in parents and `) {
+		t.Errorf("zip query %s", got)
 	}
 }
 
@@ -419,6 +538,51 @@ func TestQuotaIsErrQuota(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "SECRET") {
 		t.Errorf("google text leaked: %v", err)
+	}
+}
+
+func TestUploadZipSizeMismatchIsAnError(t *testing.T) {
+	for name, c := range map[string]struct {
+		answer string
+		ok     bool
+	}{
+		"short":     {`{"id":"f","size":"4"}`, false},
+		"long":      {`{"id":"f","size":"6"}`, false},
+		"zero":      {`{"id":"f","size":"0"}`, false},
+		"the same":  {`{"id":"f","size":"5"}`, true},
+		"not given": {`{"id":"f"}`, true},
+	} {
+		client := onChunkPut(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_, _ = io.WriteString(w, c.answer)
+		})
+		id, size, err := client.UploadZip(context.Background(), "fold", "lumina-x.zip", strings.NewReader("bytes"))
+		if c.ok && (err != nil || id != "f" || size != 5) {
+			t.Errorf("%s: %q, %d, %v", name, id, size, err)
+		}
+		if !c.ok && (err == nil || id != "") {
+			t.Errorf("%s: %q, %v", name, id, err)
+		}
+	}
+}
+
+func TestStatusErrorCarriesTheCode(t *testing.T) {
+	for code, body := range map[int]string{
+		401: "SECRET", 404: "SECRET", 429: "SECRET", 500: "SECRET",
+		403: `{"error":{"message":"SECRET","errors":[{"reason":"storageQuotaExceeded"}]}}`,
+	} {
+		c := onChunkPut(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, body)
+		})
+		_, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", strings.NewReader("x"))
+		var status *StatusError
+		if !errors.As(err, &status) || status.Code != code {
+			t.Errorf("%d: err=%v", code, err)
+		}
+		if err != nil && (!strings.Contains(err.Error(), strconv.Itoa(code)) || strings.Contains(err.Error(), "SECRET")) {
+			t.Errorf("%d: text %v", code, err)
+		}
 	}
 }
 

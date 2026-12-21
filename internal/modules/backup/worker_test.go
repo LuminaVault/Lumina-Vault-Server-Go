@@ -35,6 +35,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,6 +45,7 @@ type driveFile struct {
 	id, name string
 	body     []byte
 	created  time.Time
+	folder   string // "" is in every folder
 }
 
 // stubGoogle is the token endpoint and Drive.
@@ -51,10 +53,9 @@ type stubGoogle struct {
 	srv *httptest.Server
 
 	mu          sync.Mutex
-	folders     []string
+	folders     []string    // ids, oldest first, all called "Lumina Backups"
 	files       []driveFile // oldest first
-	body        []byte      // of the upload in progress
-	name        string
+	uploads     []driveFile // started; number n is at /session/n
 	nextID      int
 	requests    []string // Drive requests, "METHOD /path"
 	auths       []string
@@ -107,6 +108,12 @@ func (s *stubGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.nextID++
 		s.folders = append(s.folders, "folder-"+strconv.Itoa(s.nextID))
 		_, _ = fmt.Fprintf(w, `{"id":%q}`, s.folders[len(s.folders)-1])
+	case r.Method == http.MethodGet && r.URL.Path == "/drive/files" && isFolderLookup(r):
+		out := []map[string]string{}
+		for _, id := range slices.Backward(s.folders) {
+			out = append(out, map[string]string{"id": id, "name": "Lumina Backups"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": out})
 	case r.Method == http.MethodGet && r.URL.Path == "/drive/files":
 		type file struct {
 			ID          string    `json:"id"`
@@ -115,30 +122,44 @@ func (s *stubGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		out := []file{}
 		for _, f := range slices.Backward(s.files) {
-			out = append(out, file{f.id, f.name, f.created})
+			if strings.Contains(r.URL.Query().Get("q"), "'"+f.folder+"' in parents") || f.folder == "" {
+				out = append(out, file{f.id, f.name, f.created})
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"files": out})
 	case r.Method == http.MethodPost && r.URL.Path == "/upload/files":
 		var meta struct {
-			Name string `json:"name"`
+			Name    string   `json:"name"`
+			Parents []string `json:"parents"`
 		}
 		_ = json.Unmarshal(body, &meta)
-		s.name, s.body = meta.Name, nil
-		w.Header().Set("Location", s.srv.URL+"/session/1")
-	case r.Method == http.MethodPut && r.URL.Path == "/session/1":
-		s.body = append(s.body, body...)
+		s.uploads = append(s.uploads, driveFile{name: meta.Name, folder: strings.Join(meta.Parents, ",")})
+		w.Header().Set("Location", s.srv.URL+"/session/"+strconv.Itoa(len(s.uploads)))
+	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/session/"):
+		n, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/session/"))
+		if err != nil || n < 1 || n > len(s.uploads) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		up := &s.uploads[n-1]
+		up.body = append(up.body, body...)
 		if strings.HasSuffix(r.Header.Get("Content-Range"), "/*") {
-			w.Header().Set("Range", "bytes=0-"+strconv.Itoa(len(s.body)-1))
+			w.Header().Set("Range", "bytes=0-"+strconv.Itoa(len(up.body)-1))
 			w.WriteHeader(http.StatusPermanentRedirect)
 			return
 		}
 		s.nextID++
-		f := driveFile{"file-" + strconv.Itoa(s.nextID), s.name, s.body, time.Now()}
+		f := *up
+		f.id, f.created = "file-"+strconv.Itoa(s.nextID), time.Now()
 		s.files = append(s.files, f)
 		_, _ = fmt.Fprintf(w, `{"id":%q,"size":"%d"}`, f.id, len(f.body))
 	default:
 		w.WriteHeader(http.StatusTeapot)
 	}
+}
+
+func isFolderLookup(r *http.Request) bool {
+	return strings.Contains(r.URL.Query().Get("q"), "mimeType='application/vnd.google-apps.folder'")
 }
 
 func (s *stubGoogle) set(f func(*stubGoogle)) {
@@ -271,12 +292,17 @@ func TestWorker(t *testing.T) {
 		{"a file already gone is not a retention failure", testRetentionNotFound},
 		{"a failed retention leaves the run ok", testRetentionFails},
 		{"a deleted folder is recreated", testFolderRecreated},
+		{"a reconnect goes on in the same folder", testFolderAfterReconnect},
+		{"a failed folder lookup makes no folder", testFolderLookupFails},
 		{"a rejected refresh is needs_reauth and not retried", testRefreshRejected},
 		{"a Drive 401 is needs_reauth", testDriveUnauthorized},
 		{"no usable grant is not_connected", testNotConnected},
 		{"a scope withdrawn during an upload stops it", testScopeWithdrawn},
 		{"quota is quota", testQuota},
 		{"over the zip limits is too_large", testTooLarge},
+		{"an oversized vault sends no vault file", testOversizedVault},
+		{"a token that expires during an upload is refreshed", testTokenExpiresMidUpload},
+		{"a size that differs in Drive is failed and prunes nothing", testSizeMismatch},
 		{"an unknown error is failed and retried", testUnknownError},
 		{"a failed export is failed and uploads nothing", testExportFails},
 		{"an export that fails like an end of file is failed", testExportEOF},
@@ -377,7 +403,16 @@ func testRetentionNotFound(t *testing.T, v workerEnv) {
 
 func testRetentionFails(t *testing.T, v workerEnv) {
 	u := v.connected()
-	v.stub.refuse("GET /drive/files", http.StatusInternalServerError, "SECRET-from-google")
+	v.stub.set(func(s *stubGoogle) {
+		s.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodGet || isFolderLookup(r) {
+				return false
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, "SECRET-from-google")
+			return true
+		}
+	})
 	logs := captureLogs(t)
 	require.NoError(t, v.manual(u))
 	require.Equal(t, "ok", *v.row(u).LastStatus)
@@ -397,6 +432,36 @@ func testFolderRecreated(t *testing.T, v workerEnv) {
 	require.NotEqual(t, "folder-1", *v.row(u).FolderID)
 }
 
+// A disconnect forgets the folder's id. Another folder would leave the older
+// zips in the first for good.
+func testFolderAfterReconnect(t *testing.T, v workerEnv) {
+	u := v.connected()
+	for range 3 {
+		require.NoError(t, v.manual(u))
+	}
+	require.Equal(t, http.StatusNoContent, v.do(u, http.MethodDelete, path, "").code)
+	require.Nil(t, v.row(u).FolderID)
+	v.account(u, scopeDrive, "connected")
+	require.NoError(t, v.manual(u))
+	require.Equal(t, "folder-1", *v.row(u).FolderID)
+	v.stub.set(func(s *stubGoogle) { require.Equal(t, []string{"folder-1"}, s.folders) })
+	var ids []string
+	for _, f := range v.stub.stored() {
+		require.Equal(t, "folder-1", f.folder)
+		ids = append(ids, f.id)
+	}
+	require.Equal(t, []string{"file-3", "file-4", "file-5"}, ids, "the oldest, file-2, is gone")
+}
+
+func testFolderLookupFails(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.stub.refuse("GET /drive/files", http.StatusInternalServerError, "SECRET-from-google")
+	requireRetried(t, v.manual(u), "drive backup: folder check failed (HTTP 500)")
+	require.Equal(t, []string{"GET /drive/files"}, v.stub.seen())
+	require.Equal(t, "failed", *v.row(u).LastStatus)
+	require.Nil(t, v.row(u).FolderID)
+}
+
 func testRefreshRejected(t *testing.T, v workerEnv) {
 	u := v.connected()
 	v.expireAccess(u)
@@ -412,7 +477,7 @@ func testRefreshRejected(t *testing.T, v workerEnv) {
 func testDriveUnauthorized(t *testing.T, v workerEnv) {
 	u := v.connected()
 	v.stub.refuse("POST /upload", http.StatusUnauthorized, "")
-	requireCancelled(t, v.manual(u), "drive backup: Google needs a reconnect")
+	requireCancelled(t, v.manual(u), "drive backup: Google needs a reconnect (HTTP 401)")
 	require.Equal(t, "needs_reauth", *v.row(u).LastStatus)
 }
 
@@ -446,7 +511,7 @@ func testScopeWithdrawn(t *testing.T, v workerEnv) {
 func testQuota(t *testing.T, v workerEnv) {
 	u := v.connected()
 	v.stub.refuse("PUT /session", http.StatusForbidden, `{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}`)
-	requireCancelled(t, v.manual(u), "drive backup: the Drive is full")
+	requireCancelled(t, v.manual(u), "drive backup: the Drive is full (HTTP 403)")
 	require.Equal(t, "quota", *v.row(u).LastStatus)
 }
 
@@ -463,19 +528,92 @@ func testTooLarge(t *testing.T, v workerEnv) {
 	require.Empty(t, v.stub.stored(), "a cut-off archive is never finished in Drive")
 }
 
+func testOversizedVault(t *testing.T, v workerEnv) {
+	u := v.connected()
+	paths := vaultpaths.Paths{Root: t.TempDir()}
+	v.opts.Export = vault.New(v.pool, vault.Options{Paths: paths, HermesDataRoot: t.TempDir()})
+	require.NoError(t, os.MkdirAll(paths.Raw(u), 0o750))
+	// More than one chunk, so that starting on raw/ would show as a PUT.
+	require.NoError(t, os.WriteFile(filepath.Join(paths.Raw(u), "a.bin"), make([]byte, gdrive.ChunkSize+1), 0o600))
+	for _, name := range []string{"b.bin", "c.bin"} { // sparse: they take no space
+		f, err := os.Create(filepath.Join(paths.Raw(u), name))
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate(2<<30))
+		require.NoError(t, f.Close())
+	}
+	// Stop a run that does start on them.
+	v.stub.refuse("PUT /session", http.StatusInternalServerError, "")
+
+	requireCancelled(t, v.manual(u), "drive backup: the export is over 4 GiB")
+	require.Equal(t, "too_large", *v.row(u).LastStatus)
+	require.NotContains(t, v.stub.seen(), "PUT /session/1")
+	require.Empty(t, v.stub.stored())
+}
+
+func testTokenExpiresMidUpload(t *testing.T, v workerEnv) {
+	u := v.connected()
+	big := make([]byte, 2*gdrive.ChunkSize+5)
+	v.opts.Export = exportFunc(func(_ context.Context, w io.Writer, _ uuid.UUID) error {
+		_, err := w.Write(big)
+		return err
+	})
+	var mu sync.Mutex
+	var puts []string
+	v.stub.set(func(s *stubGoogle) {
+		s.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPut {
+				return false
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			puts = append(puts, r.Header.Get("Authorization"))
+			if len(puts) == 1 {
+				_, err := v.pool.Exec(context.Background(), `UPDATE calendar_accounts SET access_expires_at = now() - interval '1 minute' WHERE tenant_id = $1`, u)
+				assert.NoError(t, err)
+				return false
+			}
+			if puts[len(puts)-1] == "Bearer at-secret" { // Google would refuse it now
+				w.WriteHeader(http.StatusUnauthorized)
+				return true
+			}
+			return false
+		}
+	})
+	require.NoError(t, v.manual(u))
+	require.Equal(t, []string{"Bearer at-secret", "Bearer at-fresh", "Bearer at-fresh"}, puts)
+	require.Equal(t, "ok", *v.row(u).LastStatus)
+	files := v.stub.stored()
+	require.Len(t, files, 1)
+	require.True(t, bytes.Equal(big, files[0].body))
+}
+
+func testSizeMismatch(t *testing.T, v workerEnv) {
+	u := v.connected()
+	require.NoError(t, v.manual(u))
+	v.exec(`UPDATE drive_backup_settings SET keep = 1 WHERE tenant_id = $1`, u)
+	good, before := v.stub.stored(), v.row(u)
+	v.stub.refuse("PUT /session", http.StatusOK, `{"id":"cut-off","size":"4"}`)
+	requireRetried(t, v.manual(u), "drive backup: upload failed")
+	row := v.row(u)
+	require.Equal(t, "failed", *row.LastStatus)
+	require.Equal(t, before.LastOkAt, row.LastOkAt)
+	require.Equal(t, before.LastFileID, row.LastFileID)
+	require.Equal(t, good, v.stub.stored())
+}
+
 func testUnknownError(t *testing.T, v workerEnv) {
 	u := v.connected()
 	require.NoError(t, v.manual(u))
 	before := v.row(u)
 	v.stub.refuse("PUT /session", http.StatusInternalServerError, "SECRET-from-google")
-	requireRetried(t, v.manual(u), "drive backup: upload failed")
+	requireRetried(t, v.manual(u), "drive backup: upload failed (HTTP 500)")
 	row := v.row(u)
 	require.Equal(t, "failed", *row.LastStatus)
 	require.True(t, row.LastRunAt.After(*before.LastRunAt))
 	require.Equal(t, before.LastFileID, row.LastFileID)
 
 	v.stub.refuse("GET /drive/files/", http.StatusInternalServerError, "SECRET-from-google")
-	requireRetried(t, v.manual(u), "drive backup: folder check failed")
+	requireRetried(t, v.manual(u), "drive backup: folder check failed (HTTP 500)")
 	v.expireAccess(u)
 	v.stub.set(func(s *stubGoogle) { s.tokenStatus = http.StatusBadGateway })
 	requireRetried(t, v.manual(u), "drive backup: Google token failed")
@@ -588,7 +726,7 @@ func testUploadFailureEndsExport(t *testing.T, v workerEnv) {
 		ctxErr = ctx.Err()
 		return writeErr
 	})
-	requireRetried(t, v.manual(u), "drive backup: upload failed")
+	requireRetried(t, v.manual(u), "drive backup: upload failed (HTTP 500)")
 	// Read without a lock: Work has waited for the goroutine that wrote them.
 	require.Error(t, writeErr)
 	require.ErrorIs(t, ctxErr, context.Canceled)

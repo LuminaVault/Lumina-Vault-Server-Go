@@ -51,8 +51,9 @@ const (
 )
 
 // River stores and logs what Work returns, so it returns only these and the
-// fixed texts in fail. The errors behind them can quote Google, or name a
-// user's files, and are never logged either.
+// fixed texts in fail, with the HTTP status Drive answered (withStatus). The
+// errors behind them can quote Google, or name a user's files, and are never
+// logged either.
 var (
 	errBusy         = errors.New("drive backup: another run is in progress")
 	errScheduleOff  = errors.New("drive backup: the schedule is off")
@@ -304,9 +305,18 @@ func (w *Worker) finishFailed(ctx context.Context, tenant uuid.UUID, at time.Tim
 		return fail(ctx, "recording the run")
 	}
 	if final != nil {
-		return river.JobCancel(final)
+		return river.JobCancel(withStatus(final, cause))
 	}
-	return fail(ctx, innermostStep(cause))
+	return withStatus(fail(ctx, innermostStep(cause)), cause)
+}
+
+// withStatus adds to err the HTTP status that caused it, if one did.
+func withStatus(err, cause error) error {
+	var status *gdrive.StatusError
+	if !errors.As(cause, &status) {
+		return err
+	}
+	return fmt.Errorf("%w (HTTP %d)", err, status.Code)
 }
 
 // innermostStep is the step closest to the cause: an upload also fails when
