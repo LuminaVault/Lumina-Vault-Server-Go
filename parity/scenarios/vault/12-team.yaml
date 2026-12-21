@@ -74,3 +74,8 @@ steps:
     as: vault_ed
     request: {method: GET, path: /v1/vault/export, headers: {X-Vault-ID: 5a017000-0000-4000-8000-0000000007c1}}
     zip: true
+    # Export v2 is Go-only (see 08-export.yaml), so only the 200 is compared
+    # here. That the archive is still the personal vault, without the team's
+    # files, is pinned by TestVaultExport ("export with a team vault id is still
+    # the personal vault").
+    ignore: ["$.entries", "$.size"]

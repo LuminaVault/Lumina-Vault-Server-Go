@@ -14,6 +14,7 @@ import (
 	"lumina/internal/soul"
 	"lumina/internal/vaultfiles"
 	"lumina/internal/wire"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,7 +29,9 @@ import (
 )
 
 // VaultExportService: a streaming, uncompressed zip of the tenant's vault, with
-// SOUL.md and memories.json at the root and every file under raw/. Each entry uses
+// README.md, SOUL.md and memories.json at the root, the chats under
+// conversations/ and agent-rooms/ (export v2, export_chats.go) and every file
+// under raw/. Each entry uses
 // the data descriptor flag, so a file's CRC and size follow its body and only one
 // chunk is ever in memory. No zip64: over 4 GiB is an error.
 const (
@@ -81,6 +84,9 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 	exportedAt := m.now()
 	rawRoot := m.paths.Raw(user.ID)
 
+	if err := z.storedEntry("README.md", []byte(exportReadme(exportedAt)), exportedAt); err != nil {
+		return err
+	}
 	// Prefer the file on disk. Accounts older than SOULService have none, and get
 	// a manifest built here.
 	soulData, soulTime := m.soulForExport(rawRoot, user, exportedAt)
@@ -88,6 +94,12 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 		return err
 	}
 	if err := m.memoriesEntry(ctx, z, user.ID, since, exportedAt); err != nil {
+		return err
+	}
+	if err := m.conversationsEntries(ctx, z, user.ID, since, exportedAt); err != nil {
+		return err
+	}
+	if err := m.agentRoomsEntries(ctx, z, user.ID, since, exportedAt); err != nil {
 		return err
 	}
 	if vaultfiles.Exists(rawRoot) {
@@ -193,16 +205,41 @@ func sinceParam(since *time.Time) pgtype.Timestamptz {
 	return pgtype.Timestamptz{Time: *since, Valid: true}
 }
 
-// encodeExportMemory is what Swift's JSONEncoder writes for MemoryExportRow with
-// sortedKeys, withoutEscapingSlashes and iso8601 dates: nil keys left out.
+// encodeExportMemory writes one memory as Swift's JSONEncoder would with
+// sortedKeys, withoutEscapingSlashes and iso8601 dates. Export v2 adds every
+// memory field past Swift's four, so leaving takes all of it (place included);
+// nil, empty, zero and false values, and a non-finite coordinate, are left out.
 func encodeExportMemory(row db.ExportMemoriesRow) string {
 	var b strings.Builder
-	b.WriteString(`{"content":`)
-	writeSwiftJSONString(&b, row.Content)
-	if row.CreatedAt != nil {
-		b.WriteString(`,"createdAt":"` + row.CreatedAt.UTC().Format(swiftISO8601Seconds) + `"`)
+	b.WriteString(`{`)
+	writeExportFloat(&b, "accuracyM", row.AccuracyM)
+	if b.Len() > 1 {
+		b.WriteByte(',')
 	}
+	b.WriteString(`"content":`)
+	writeSwiftJSONString(&b, row.Content)
+	writeExportTime(&b, "createdAt", row.CreatedAt)
 	b.WriteString(`,"id":"` + ids.Upper(row.ID) + `"`)
+	writeExportString(&b, "kind", derefString(row.Kind))
+	writeExportTime(&b, "lastReviewedAt", row.LastReviewedAt)
+	writeExportFloat(&b, "lat", row.Lat)
+	writeExportFloat(&b, "lng", row.Lng)
+	writeExportTime(&b, "nextReviewAt", row.NextReviewAt)
+	writeExportUUID(&b, "originConversationMessageId", row.OriginConversationMessageID)
+	writeExportString(&b, "originKind", row.OriginKind)
+	writeExportString(&b, "originModel", derefString(row.OriginModel))
+	writeExportString(&b, "originProvider", derefString(row.OriginProvider))
+	writeExportString(&b, "originSourceId", derefString(row.OriginSourceID))
+	writeExportString(&b, "placeName", derefString(row.PlaceName))
+	if row.ResurfaceMuted {
+		b.WriteString(`,"resurfaceMuted":true`)
+	}
+	if row.ReviewCount != 0 {
+		b.WriteString(`,"reviewCount":` + strconv.FormatInt(row.ReviewCount, 10))
+	}
+	writeExportString(&b, "reviewState", row.ReviewState)
+	writeExportUUID(&b, "sourceVaultFileId", row.SourceVaultFileID)
+	writeExportUUID(&b, "spaceId", row.SpaceID)
 	if row.Tags != nil {
 		b.WriteString(`,"tags":[`)
 		for i, tag := range row.Tags {
@@ -213,8 +250,48 @@ func encodeExportMemory(row db.ExportMemoriesRow) string {
 		}
 		b.WriteByte(']')
 	}
+	writeExportTime(&b, "updatedAt", row.UpdatedAt)
 	b.WriteByte('}')
 	return b.String()
+}
+
+// writeExportFloat writes a coordinate as a JSON number. It writes no leading
+// comma for the object's first key, which only accuracyM can be.
+func writeExportFloat(b *strings.Builder, key string, f *float64) {
+	if f == nil || math.IsNaN(*f) || math.IsInf(*f, 0) {
+		return
+	}
+	if b.Len() > 1 {
+		b.WriteByte(',')
+	}
+	b.WriteString(`"` + key + `":` + strconv.FormatFloat(*f, 'g', -1, 64))
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func writeExportString(b *strings.Builder, key, value string) {
+	if value == "" {
+		return
+	}
+	b.WriteString(`,"` + key + `":`)
+	writeSwiftJSONString(b, value)
+}
+
+func writeExportUUID(b *strings.Builder, key string, id *uuid.UUID) {
+	if id != nil {
+		b.WriteString(`,"` + key + `":"` + ids.Upper(*id) + `"`)
+	}
+}
+
+func writeExportTime(b *strings.Builder, key string, t *time.Time) {
+	if t != nil {
+		b.WriteString(`,"` + key + `":"` + t.UTC().Format(swiftISO8601Seconds) + `"`)
+	}
 }
 
 // writeSwiftJSONString escapes as Foundation does: quote, backslash, control
