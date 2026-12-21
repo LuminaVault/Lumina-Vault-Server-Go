@@ -962,8 +962,14 @@ func TestVaultExport(t *testing.T) {
 		v.upload(u, "a.md", "# a")
 		deny(t, filepath.Dir(raw))
 	})
-	strict("a raw folder that can't be looked at, without rows", false, func(t *testing.T, _ uuid.UUID, raw string) {
+	strict("a raw folder that can't be looked at, without rows", true, func(t *testing.T, _ uuid.UUID, raw string) {
 		require.NoError(t, os.MkdirAll(raw, 0o755))
+		deny(t, filepath.Dir(raw))
+	})
+	// Creating a vault writes SOUL.md and no row, so the table can't tell.
+	strict("a raw folder that can't be looked at, with only a SOUL.md", true, func(t *testing.T, _ uuid.UUID, raw string) {
+		require.NoError(t, os.MkdirAll(raw, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(raw, "SOUL.md"), []byte("# mine"), 0o600))
 		deny(t, filepath.Dir(raw))
 	})
 	strict("raw is a link", true, func(t *testing.T, u uuid.UUID, raw string) {

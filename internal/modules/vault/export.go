@@ -103,7 +103,8 @@ func (m *Module) WriteExport(ctx context.Context, w io.Writer, tenant uuid.UUID)
 
 // checkRaw reports whether there is a raw/ to walk, for a strict export. With
 // none, or an empty one, the table decides: no rows is a vault with no files,
-// and rows mean the files are elsewhere, as when the volume is not mounted.
+// and rows mean the files are elsewhere, as when the volume is not mounted. A raw/
+// that can't be looked at is an error whatever the table says.
 //
 // It asks only whether there is anything at all, because single rows and files
 // do differ: deleting a Space keeps its rows, for one. So it can't see every
@@ -112,6 +113,9 @@ func (m *Module) WriteExport(ctx context.Context, w io.Writer, tenant uuid.UUID)
 // raw/ is not empty and the older files are missed.
 func (m *Module) checkRaw(ctx context.Context, tenant uuid.UUID, rawRoot string) (bool, error) {
 	info, err := os.Lstat(rawRoot)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err // not known to be missing, and the table lists no SOUL.md
+	}
 	if err == nil {
 		if !info.IsDir() { // the walk would not follow a link
 			return false, errors.New("vault export: raw is not a directory")
@@ -152,7 +156,7 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 	// Prefer the file on disk. Accounts older than SOULService have none, and get
 	// a manifest built here.
 	soulData, soulTime, err := m.soulForExport(rawRoot, user, exportedAt)
-	if err != nil && strict && hasRaw {
+	if err != nil && strict {
 		return err
 	}
 	if err := z.storedEntry(soul.FileName, soulData, soulTime); err != nil {
