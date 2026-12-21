@@ -26,13 +26,14 @@ func (q *Queries) Disable(ctx context.Context, tenantID uuid.UUID) error {
 const dueTenants = `-- name: DueTenants :many
 SELECT tenant_id FROM drive_backup_settings
 WHERE enabled
-  AND (last_run_at IS NULL OR last_run_at <= NOW() - make_interval(days => interval_days))
+  AND (last_run_at IS NULL OR last_run_at <= NOW() - make_interval(days => interval_days) + INTERVAL '1 hour')
 ORDER BY last_run_at ASC NULLS FIRST, tenant_id
 LIMIT $1
 `
 
 // DueTenants are the enabled users whose last run is at least their interval
-// old, never-run first.
+// old, never-run first. The hour of slack (dueSlack in worker.go) is one sweep:
+// without it a daily backup would slip an hour or more every day.
 func (q *Queries) DueTenants(ctx context.Context, maxRows int32) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, dueTenants, maxRows)
 	if err != nil {

@@ -29,22 +29,33 @@ const (
 	cancelGrace = 5 * time.Second
 )
 
+// MaxJobTimeout is the longest a worker's Timeout may be.
+const MaxJobTimeout = 2 * time.Hour
+
+// rescueAfter is when River takes a job for dead and runs it again. River's
+// default is an hour. Its rescuer does leave a job alone until the worker's own
+// Timeout has passed, but not while a job that used all of it is still
+// returning, which is what the margin is for.
+const rescueAfter = MaxJobTimeout + 15*time.Minute
+
 // New builds a client that works the default queue, two jobs at a time. It logs
 // through slog.Default. Nothing runs until Start.
 //
 // A job is cancelled after River's default of one minute unless its worker
-// overrides Timeout.
+// overrides Timeout, with at most MaxJobTimeout. A job whose process died runs
+// again after rescueAfter.
 func New(pool *pgxpool.Pool, workers *river.Workers, periodic []*river.PeriodicJob) (*river.Client[pgx.Tx], error) {
 	return newClient(pool, workers, periodic, softStopTimeout)
 }
 
 func newClient(pool *pgxpool.Pool, workers *river.Workers, periodic []*river.PeriodicJob, softStop time.Duration) (*river.Client[pgx.Tx], error) {
 	c, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Logger:          slog.Default(),
-		PeriodicJobs:    periodic,
-		Queues:          map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: maxWorkers}},
-		SoftStopTimeout: softStop,
-		Workers:         workers,
+		Logger:               slog.Default(),
+		PeriodicJobs:         periodic,
+		Queues:               map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: maxWorkers}},
+		RescueStuckJobsAfter: rescueAfter,
+		SoftStopTimeout:      softStop,
+		Workers:              workers,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("riverx: %w", err)

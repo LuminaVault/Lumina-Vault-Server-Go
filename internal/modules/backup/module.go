@@ -41,9 +41,9 @@ func (DriveBackupArgs) Kind() string { return "drive_backup" }
 
 // InsertOpts allows one job per user per hour, whoever asked first: only
 // TenantID is tagged unique. River's period is a fixed clock bucket, not an
-// hour since the last insert.
+// hour since the last insert. Five attempts spread over about six minutes.
 func (DriveBackupArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: time.Hour}}
+	return river.InsertOpts{MaxAttempts: 5, UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: time.Hour}}
 }
 
 type Module struct {

@@ -1,0 +1,806 @@
+package backup_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"lumina/internal/dbtest"
+	"lumina/internal/gdrive"
+	"lumina/internal/migrations"
+	"lumina/internal/modules/backup"
+	"lumina/internal/modules/backup/db"
+	"lumina/internal/modules/calendar"
+	"lumina/internal/modules/vault"
+	"lumina/internal/riverx"
+	"lumina/internal/vaultpaths"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/stretchr/testify/require"
+)
+
+const waitFor = 20 * time.Second
+
+type driveFile struct {
+	id, name string
+	body     []byte
+	created  time.Time
+}
+
+// stubGoogle is the token endpoint and Drive.
+type stubGoogle struct {
+	srv *httptest.Server
+
+	mu          sync.Mutex
+	folders     []string
+	files       []driveFile // oldest first
+	body        []byte      // of the upload in progress
+	name        string
+	nextID      int
+	requests    []string // Drive requests, "METHOD /path"
+	auths       []string
+	tokenStatus int
+	tokenBody   string
+	// intercept answers a Drive request itself when it returns true. It runs
+	// without the lock held.
+	intercept func(w http.ResponseWriter, r *http.Request) bool
+}
+
+func newStub(t *testing.T) *stubGoogle {
+	t.Helper()
+	s := &stubGoogle{tokenStatus: http.StatusOK, tokenBody: `{"access_token":"at-fresh","expires_in":3600}`}
+	s.srv = httptest.NewServer(s)
+	t.Cleanup(s.srv.Close)
+	return s
+}
+
+func (s *stubGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/token" {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		w.WriteHeader(s.tokenStatus)
+		_, _ = io.WriteString(w, s.tokenBody)
+		return
+	}
+	s.mu.Lock()
+	s.requests = append(s.requests, r.Method+" "+r.URL.Path)
+	s.auths = append(s.auths, r.Header.Get("Authorization"))
+	intercept := s.intercept
+	s.mu.Unlock()
+	if intercept != nil && intercept(w, r) {
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, isFile := strings.CutPrefix(r.URL.Path, "/drive/files/")
+	switch {
+	case r.Method == http.MethodGet && isFile:
+		if !slices.Contains(s.folders, id) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"id":%q,"trashed":false}`, id)
+	case r.Method == http.MethodDelete && isFile:
+		s.files = slices.DeleteFunc(s.files, func(f driveFile) bool { return f.id == id })
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodPost && r.URL.Path == "/drive/files":
+		s.nextID++
+		s.folders = append(s.folders, "folder-"+strconv.Itoa(s.nextID))
+		_, _ = fmt.Fprintf(w, `{"id":%q}`, s.folders[len(s.folders)-1])
+	case r.Method == http.MethodGet && r.URL.Path == "/drive/files":
+		type file struct {
+			ID          string    `json:"id"`
+			Name        string    `json:"name"`
+			CreatedTime time.Time `json:"createdTime"`
+		}
+		out := []file{}
+		for _, f := range slices.Backward(s.files) {
+			out = append(out, file{f.id, f.name, f.created})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": out})
+	case r.Method == http.MethodPost && r.URL.Path == "/upload/files":
+		var meta struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(body, &meta)
+		s.name, s.body = meta.Name, nil
+		w.Header().Set("Location", s.srv.URL+"/session/1")
+	case r.Method == http.MethodPut && r.URL.Path == "/session/1":
+		s.body = append(s.body, body...)
+		if strings.HasSuffix(r.Header.Get("Content-Range"), "/*") {
+			w.Header().Set("Range", "bytes=0-"+strconv.Itoa(len(s.body)-1))
+			w.WriteHeader(http.StatusPermanentRedirect)
+			return
+		}
+		s.nextID++
+		f := driveFile{"file-" + strconv.Itoa(s.nextID), s.name, s.body, time.Now()}
+		s.files = append(s.files, f)
+		_, _ = fmt.Fprintf(w, `{"id":%q,"size":"%d"}`, f.id, len(f.body))
+	default:
+		w.WriteHeader(http.StatusTeapot)
+	}
+}
+
+func (s *stubGoogle) set(f func(*stubGoogle)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f(s)
+}
+
+func (s *stubGoogle) stored() []driveFile {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.files)
+}
+
+func (s *stubGoogle) seen() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.requests)
+}
+
+// refuse answers matching requests with code and body.
+func (s *stubGoogle) refuse(match string, code int, body string) {
+	s.set(func(s *stubGoogle) {
+		s.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+			if !strings.HasPrefix(r.Method+" "+r.URL.Path, match) {
+				return false
+			}
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, body)
+			return true
+		}
+	})
+}
+
+type exportFunc func(ctx context.Context, w io.Writer, tenant uuid.UUID) error
+
+func (f exportFunc) WriteExport(ctx context.Context, w io.Writer, tenant uuid.UUID) error {
+	return f(ctx, w, tenant)
+}
+
+func smallExport(_ context.Context, w io.Writer, _ uuid.UUID) error {
+	_, err := io.WriteString(w, "small zip")
+	return err
+}
+
+// workerEnv adds a worker and its Google to the routes' env.
+type workerEnv struct {
+	env
+	stub   *stubGoogle
+	google *calendar.Google
+	opts   backup.WorkerOptions
+}
+
+func workerSetup(t *testing.T, pool *pgxpool.Pool) workerEnv {
+	t.Helper()
+	v := setup(t, pool, "client-id")
+	stub := newStub(t)
+	google := calendar.NewGoogle(pool, calendar.GoogleOptions{
+		Box: v.box, ClientID: "client-id", ClientSecret: "not-a-secret", RedirectURI: "https://api.test/cb",
+		Endpoints: calendar.Endpoints{Token: stub.srv.URL + "/token", Revoke: stub.srv.URL + "/revoke", CalendarBase: stub.srv.URL + "/cal"},
+	})
+	return workerEnv{env: v, stub: stub, google: google, opts: backup.WorkerOptions{
+		Export: exportFunc(smallExport),
+		Google: google,
+		Drive: func(token backup.TokenFunc) backup.Drive {
+			return &gdrive.Client{Base: stub.srv.URL + "/drive", Upload: stub.srv.URL + "/upload", HTTP: stub.srv.Client(), Token: token}
+		},
+	}}
+}
+
+func migratedPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool := dbtest.Postgres(t)
+	require.NoError(t, migrations.Up(context.Background(), pool, migrations.SQL()))
+	return pool
+}
+
+// connected is a user with a live Drive grant.
+func (v workerEnv) connected() uuid.UUID {
+	v.t.Helper()
+	u := v.user()
+	v.account(u, scopeDrive, "connected")
+	return u
+}
+
+func (v workerEnv) expireAccess(u uuid.UUID) {
+	v.t.Helper()
+	v.exec(`UPDATE calendar_accounts SET access_expires_at = now() - interval '1 minute' WHERE tenant_id = $1`, u)
+}
+
+func (v workerEnv) work(ctx context.Context, u uuid.UUID, manual bool) error {
+	return backup.NewWorker(v.pool, v.opts).Work(ctx, &river.Job[backup.DriveBackupArgs]{
+		JobRow: &rivertype.JobRow{ID: 1, Attempt: 1, MaxAttempts: 5},
+		Args:   backup.DriveBackupArgs{TenantID: u, Manual: manual},
+	})
+}
+
+func (v workerEnv) manual(u uuid.UUID) error { return v.work(context.Background(), u, true) }
+
+func (v workerEnv) row(u uuid.UUID) db.DriveBackupSetting {
+	v.t.Helper()
+	row, err := db.New(v.pool).GetSettings(context.Background(), u)
+	require.NoError(v.t, err)
+	return row
+}
+
+func requireCancelled(t *testing.T, err error, text string) {
+	t.Helper()
+	var cancel *river.JobCancelError
+	require.ErrorAs(t, err, &cancel)
+	require.EqualError(t, errors.Unwrap(cancel), text)
+}
+
+func requireRetried(t *testing.T, err error, text string) {
+	t.Helper()
+	var cancel *river.JobCancelError
+	require.EqualError(t, err, text)
+	require.NotErrorAs(t, err, &cancel)
+}
+
+func TestWorker(t *testing.T) {
+	pool := migratedPool(t)
+	for _, c := range []struct {
+		name string
+		f    func(*testing.T, workerEnv)
+	}{
+		{"a run uploads the export and records it", testUploads},
+		{"a fourth run keeps three", testRetention},
+		{"retention uses the row's keep and skips other files", testRetentionKeep},
+		{"a file already gone is not a retention failure", testRetentionNotFound},
+		{"a failed retention leaves the run ok", testRetentionFails},
+		{"a deleted folder is recreated", testFolderRecreated},
+		{"a rejected refresh is needs_reauth and not retried", testRefreshRejected},
+		{"a Drive 401 is needs_reauth", testDriveUnauthorized},
+		{"no usable grant is not_connected", testNotConnected},
+		{"a scope withdrawn during an upload stops it", testScopeWithdrawn},
+		{"quota is quota", testQuota},
+		{"over the zip limits is too_large", testTooLarge},
+		{"an unknown error is failed and retried", testUnknownError},
+		{"a failed export is failed and uploads nothing", testExportFails},
+		{"a panicking export is failed", testExportPanics},
+		{"a failed upload ends the export", testUploadFailureEndsExport},
+		{"a disabled tenant's scheduled run does nothing, a manual one runs", testDisabled},
+		{"a scheduled run after a good one does nothing", testNotDueAnyMore},
+		{"a deleted user is cancelled", testUserGone},
+		{"two runs at once make one upload", testConcurrentRuns},
+		{"a panic and a cancelled context release the lock", testLockReleased},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v := workerSetup(t, pool)
+			c.f(t, v)
+			require.Zero(t, pool.Stat().AcquiredConns(), "every connection is back in the pool")
+			require.Zero(t, v.count(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'`), "no lock outlives its run")
+		})
+	}
+}
+
+func testUploads(t *testing.T, v workerEnv) {
+	u := v.connected()
+	root := t.TempDir()
+	mod := vault.New(v.pool, vault.Options{Paths: vaultpaths.Paths{Root: root}, HermesDataRoot: t.TempDir()})
+	raw := vaultpaths.Paths{Root: root}.Raw(u)
+	require.NoError(t, os.MkdirAll(raw, 0o750))
+	// More than one 8 MiB chunk.
+	require.NoError(t, os.WriteFile(filepath.Join(raw, "big.bin"), bytes.Repeat([]byte("lumina!"), 9<<20/7), 0o600))
+	// The archive holds the time it was made, so keep the bytes of this one.
+	var exported bytes.Buffer
+	v.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, tenant uuid.UUID) error {
+		return mod.WriteExport(ctx, io.MultiWriter(w, &exported), tenant)
+	})
+	// Already 22 December in UTC.
+	v.opts.Now = func() time.Time { return time.Date(2026, 12, 21, 23, 30, 0, 0, time.FixedZone("", -3600)) }
+
+	require.NoError(t, v.manual(u))
+
+	files := v.stub.stored()
+	require.Len(t, files, 1)
+	require.Equal(t, "lumina-2026-12-22.zip", files[0].name)
+	require.True(t, bytes.Equal(exported.Bytes(), files[0].body), "the bytes in Drive are the export's")
+	archive, err := zip.NewReader(bytes.NewReader(files[0].body), int64(len(files[0].body)))
+	require.NoError(t, err)
+	require.NotEmpty(t, archive.File)
+
+	row := v.row(u)
+	require.Equal(t, "ok", *row.LastStatus)
+	require.Equal(t, files[0].id, *row.LastFileID)
+	require.Equal(t, int64(len(files[0].body)), *row.LastBytes)
+	require.True(t, v.opts.Now().Equal(*row.LastRunAt))
+	require.Equal(t, "folder-1", *row.FolderID)
+	v.stub.set(func(s *stubGoogle) {
+		require.Equal(t, []string{"Bearer at-secret"}, slices.Compact(s.auths))
+	})
+}
+
+func testRetention(t *testing.T, v workerEnv) {
+	u := v.connected()
+	for range 4 {
+		require.NoError(t, v.manual(u))
+	}
+	var ids []string
+	for _, f := range v.stub.stored() {
+		ids = append(ids, f.id)
+	}
+	require.Equal(t, []string{"file-3", "file-4", "file-5"}, ids, "the oldest, file-2, is gone")
+}
+
+func testRetentionKeep(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.exec(`INSERT INTO drive_backup_settings (tenant_id, keep) VALUES ($1, 1)`, u)
+	v.stub.set(func(s *stubGoogle) {
+		s.files = []driveFile{{id: "mine", name: "lumina-notes.zip"}, {id: "old", name: "lumina-2026-01-01.zip"}}
+	})
+	require.NoError(t, v.manual(u))
+	files := v.stub.stored()
+	require.Len(t, files, 2)
+	require.Equal(t, "mine", files[0].id)
+	require.Equal(t, *v.row(u).LastFileID, files[1].id)
+}
+
+func testRetentionNotFound(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.exec(`INSERT INTO drive_backup_settings (tenant_id, keep) VALUES ($1, 1)`, u)
+	v.stub.set(func(s *stubGoogle) {
+		s.files = []driveFile{{id: "old", name: "lumina-2026-01-01.zip"}, {id: "gone", name: "lumina-2026-01-02.zip"}}
+	})
+	v.stub.refuse("DELETE /drive/files/gone", http.StatusNotFound, "")
+	logs := captureLogs(t)
+	require.NoError(t, v.manual(u))
+	require.NotContains(t, logs.String(), "old copies")
+	require.Contains(t, v.stub.seen(), "DELETE /drive/files/old", "the next one is still deleted")
+}
+
+func testRetentionFails(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.stub.refuse("GET /drive/files", http.StatusInternalServerError, "SECRET-from-google")
+	logs := captureLogs(t)
+	require.NoError(t, v.manual(u))
+	require.Equal(t, "ok", *v.row(u).LastStatus)
+	require.Len(t, v.stub.stored(), 1)
+	require.Contains(t, logs.String(), "old copies")
+	require.NotContains(t, logs.String(), "SECRET")
+}
+
+func testFolderRecreated(t *testing.T, v workerEnv) {
+	u := v.connected()
+	require.NoError(t, v.manual(u))
+	require.NoError(t, v.manual(u))
+	require.Equal(t, "folder-1", *v.row(u).FolderID, "an existing folder is reused")
+	v.stub.set(func(s *stubGoogle) { s.folders = nil })
+	require.NoError(t, v.manual(u))
+	v.stub.set(func(s *stubGoogle) { require.Equal(t, s.folders, []string{*v.row(u).FolderID}) })
+	require.NotEqual(t, "folder-1", *v.row(u).FolderID)
+}
+
+func testRefreshRejected(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.expireAccess(u)
+	v.stub.set(func(s *stubGoogle) { s.tokenStatus, s.tokenBody = http.StatusBadRequest, `{"error":"invalid_grant"}` })
+	requireCancelled(t, v.manual(u), "drive backup: Google needs a reconnect")
+	require.Equal(t, "needs_reauth", *v.row(u).LastStatus)
+	require.NotNil(t, v.row(u).LastRunAt)
+	require.Empty(t, v.stub.seen())
+	// The grant is now marked, which is a different path to the same status.
+	requireCancelled(t, v.manual(u), "drive backup: Google needs a reconnect")
+}
+
+func testDriveUnauthorized(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.stub.refuse("POST /upload", http.StatusUnauthorized, "")
+	requireCancelled(t, v.manual(u), "drive backup: Google needs a reconnect")
+	require.Equal(t, "needs_reauth", *v.row(u).LastStatus)
+}
+
+func testNotConnected(t *testing.T, v workerEnv) {
+	none, calendarOnly := v.user(), v.user()
+	v.account(calendarOnly, "https://www.googleapis.com/auth/calendar.events", "connected")
+	for _, u := range []uuid.UUID{none, calendarOnly} {
+		requireCancelled(t, v.manual(u), "drive backup: Google Drive is not connected")
+		require.Equal(t, "not_connected", *v.row(u).LastStatus)
+	}
+	require.Empty(t, v.stub.seen())
+}
+
+// Disconnecting Drive from a grant that also serves Calendar drops the scope
+// and nothing else, so the access token still works.
+func testScopeWithdrawn(t *testing.T, v workerEnv) {
+	u := v.user()
+	v.account(u, scopeAll3, "connected")
+	v.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, _ uuid.UUID) error {
+		if err := v.google.DisconnectDrive(ctx, u); err != nil {
+			return err
+		}
+		return smallExport(ctx, w, u)
+	})
+	requireCancelled(t, v.manual(u), "drive backup: Google Drive is not connected")
+	require.Equal(t, "not_connected", *v.row(u).LastStatus)
+	require.Empty(t, v.stub.stored())
+	require.NotContains(t, v.stub.seen(), "PUT /session/1")
+}
+
+func testQuota(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.stub.refuse("PUT /session", http.StatusForbidden, `{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}`)
+	requireCancelled(t, v.manual(u), "drive backup: the Drive is full")
+	require.Equal(t, "quota", *v.row(u).LastStatus)
+}
+
+func testTooLarge(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, _ uuid.UUID) error {
+		if err := smallExport(ctx, w, u); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: raw/private name.md", vault.ErrExportTooLarge)
+	})
+	requireCancelled(t, v.manual(u), "drive backup: the export is over 4 GiB")
+	require.Equal(t, "too_large", *v.row(u).LastStatus)
+	require.Empty(t, v.stub.stored(), "a cut-off archive is never finished in Drive")
+}
+
+func testUnknownError(t *testing.T, v workerEnv) {
+	u := v.connected()
+	require.NoError(t, v.manual(u))
+	before := v.row(u)
+	v.stub.refuse("PUT /session", http.StatusInternalServerError, "SECRET-from-google")
+	requireRetried(t, v.manual(u), "drive backup: upload failed")
+	row := v.row(u)
+	require.Equal(t, "failed", *row.LastStatus)
+	require.True(t, row.LastRunAt.After(*before.LastRunAt))
+	require.Equal(t, before.LastFileID, row.LastFileID)
+
+	v.stub.refuse("GET /drive/files/", http.StatusInternalServerError, "SECRET-from-google")
+	requireRetried(t, v.manual(u), "drive backup: folder check failed")
+	v.expireAccess(u)
+	v.stub.set(func(s *stubGoogle) { s.tokenStatus = http.StatusBadGateway })
+	requireRetried(t, v.manual(u), "drive backup: Google token failed")
+}
+
+func testExportFails(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, _ uuid.UUID) error {
+		_ = smallExport(ctx, w, u)
+		return errors.New("open /data/private name.md: denied")
+	})
+	requireRetried(t, v.manual(u), "drive backup: export failed")
+	require.Equal(t, "failed", *v.row(u).LastStatus)
+	require.Empty(t, v.stub.stored())
+}
+
+func testExportPanics(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.opts.Export = exportFunc(func(context.Context, io.Writer, uuid.UUID) error { panic("SECRET in a panic") })
+	logs := captureLogs(t)
+	requireRetried(t, v.manual(u), "drive backup: export failed")
+	require.Equal(t, "failed", *v.row(u).LastStatus)
+	require.Contains(t, logs.String(), "export panicked")
+	require.NotContains(t, logs.String(), "SECRET")
+}
+
+func testUploadFailureEndsExport(t *testing.T, v workerEnv) {
+	u := v.connected()
+	v.stub.refuse("POST /upload", http.StatusInternalServerError, "")
+	var writeErr error
+	var ctxErr error
+	v.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, _ uuid.UUID) error {
+		writeErr = smallExport(ctx, w, u) // blocks: nothing reads
+		<-ctx.Done()
+		ctxErr = ctx.Err()
+		return writeErr
+	})
+	requireRetried(t, v.manual(u), "drive backup: upload failed")
+	// Read without a lock: Work has waited for the goroutine that wrote them.
+	require.Error(t, writeErr)
+	require.ErrorIs(t, ctxErr, context.Canceled)
+}
+
+func testDisabled(t *testing.T, v workerEnv) {
+	u, never := v.connected(), v.connected()
+	require.Equal(t, http.StatusOK, v.put(u, `{"enabled":false,"intervalDays":7}`).code)
+	for _, tenant := range []uuid.UUID{u, never} {
+		requireCancelled(t, v.work(context.Background(), tenant, false), "drive backup: the schedule is off")
+	}
+	require.Empty(t, v.stub.seen())
+	require.Nil(t, v.row(u).LastRunAt)
+	require.Nil(t, v.row(u).LastStatus)
+	require.Zero(t, v.count(`SELECT count(*) FROM drive_backup_settings WHERE tenant_id = $1`, never))
+
+	require.NoError(t, v.manual(u))
+	require.Len(t, v.stub.stored(), 1)
+	require.Equal(t, http.StatusOK, v.put(u, `{"enabled":true,"intervalDays":7}`).code)
+}
+
+// When jobs queue for longer than an hour, two sweeps each add one for the
+// same tenant.
+func testNotDueAnyMore(t *testing.T, v workerEnv) {
+	u := v.connected()
+	require.Equal(t, http.StatusOK, v.put(u, `{"enabled":true,"intervalDays":1}`).code)
+	scheduled := func() error { return v.work(context.Background(), u, false) }
+	require.NoError(t, scheduled())
+	before := v.row(u)
+	requireCancelled(t, scheduled(), "drive backup: already backed up")
+	require.Equal(t, before, v.row(u))
+	require.Len(t, v.stub.stored(), 1)
+
+	v.exec(`UPDATE drive_backup_settings SET last_run_at = now() - interval '23 hours 1 minute' WHERE tenant_id = $1`, u)
+	require.NoError(t, scheduled(), "as due as the sweep says")
+	v.exec(`UPDATE drive_backup_settings SET last_status = 'failed' WHERE tenant_id = $1`, u)
+	require.NoError(t, scheduled(), "a retry after a failure goes ahead")
+	require.NoError(t, v.manual(u), "so does a run the user asked for")
+	require.Len(t, v.stub.stored(), 3)
+}
+
+func testUserGone(t *testing.T, v workerEnv) {
+	requireCancelled(t, v.manual(uuid.New()), "drive backup: the user no longer exists")
+
+	u := v.connected()
+	v.opts.Export = exportFunc(func(context.Context, io.Writer, uuid.UUID) error {
+		v.exec(`DELETE FROM users WHERE id = $1`, u)
+		return fmt.Errorf("load user: %w", pgx.ErrNoRows)
+	})
+	requireCancelled(t, v.manual(u), "drive backup: the user no longer exists")
+}
+
+func testConcurrentRuns(t *testing.T, v workerEnv) {
+	u, other := v.connected(), v.connected()
+	started, release := make(chan struct{}), make(chan struct{})
+	first := v
+	first.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, _ uuid.UUID) error {
+		close(started)
+		<-release
+		return smallExport(ctx, w, u)
+	})
+	result := make(chan error, 1)
+	go func() { result <- first.manual(u) }()
+	<-started
+
+	err := v.manual(u)
+	lastStatus := v.row(u).LastStatus
+	otherErr := v.manual(other)
+	close(release)
+	requireCancelled(t, err, "drive backup: another run is in progress")
+	require.Nil(t, lastStatus, "the run that was refused records nothing")
+	require.NoError(t, otherErr, "the lock is per tenant")
+	require.NoError(t, <-result)
+	require.Equal(t, "ok", *v.row(u).LastStatus)
+	require.Len(t, v.stub.stored(), 2, "one each")
+}
+
+type panickingDrive struct{ backup.Drive }
+
+func (panickingDrive) UploadZip(context.Context, string, string, io.Reader) (string, int64, error) {
+	panic("told to panic")
+}
+
+// TestWorker checks the pool and pg_locks after this.
+func testLockReleased(t *testing.T, v workerEnv) {
+	u := v.connected()
+	broken := v
+	broken.opts.Drive = func(token backup.TokenFunc) backup.Drive { return panickingDrive{v.opts.Drive(token)} }
+	require.Panics(t, func() { _ = broken.manual(u) })
+	require.Equal(t, "failed", *v.row(u).LastStatus)
+
+	v.exec(`UPDATE drive_backup_settings SET last_status = NULL WHERE tenant_id = $1`, u)
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := v
+	stopped.opts.Export = exportFunc(func(ctx context.Context, _ io.Writer, _ uuid.UUID) error {
+		cancel()
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	err := stopped.work(ctx, u, true)
+	require.ErrorIs(t, err, context.Canceled, "River tells a shutdown from a failure by this")
+	require.EqualError(t, err, "drive backup: stopped: context canceled")
+	require.Equal(t, "failed", *v.row(u).LastStatus, "recorded although the context has ended")
+
+	require.NoError(t, v.manual(u))
+}
+
+func TestJobLimits(t *testing.T) {
+	require.Equal(t, 2*time.Hour, backup.NewWorker(nil, backup.WorkerOptions{}).Timeout(nil))
+	opts := backup.DriveBackupArgs{}.InsertOpts()
+	require.Equal(t, 5, opts.MaxAttempts)
+	require.Equal(t, time.Hour, opts.UniqueOpts.ByPeriod)
+}
+
+// One request sends up to 8 MiB.
+func TestDriveClientTimeout(t *testing.T) {
+	client, ok := backup.NewDrive(nil).(*gdrive.Client)
+	require.True(t, ok)
+	require.NotNil(t, client.HTTP)
+	require.GreaterOrEqual(t, client.HTTP.Timeout, gdrive.ChunkSize/(20<<10)*time.Second, "8 MiB at 20 KiB/s")
+	require.LessOrEqual(t, client.HTTP.Timeout, 30*time.Minute)
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLogs(t *testing.T) *lockedBuffer {
+	t.Helper()
+	logs, previous := &lockedBuffer{}, slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return logs
+}
+
+// start runs a real client over the jobs of v.
+func (v workerEnv) start() *river.Client[pgx.Tx] {
+	v.t.Helper()
+	workers, periodic := backup.Jobs(v.pool, v.opts)
+	c, err := riverx.New(v.pool, workers, periodic)
+	require.NoError(v.t, err)
+	stop, err := riverx.Start(context.Background(), c)
+	require.NoError(v.t, err)
+	v.t.Cleanup(stop)
+	return c
+}
+
+func (v workerEnv) jobState(u uuid.UUID) string {
+	v.t.Helper()
+	var state string
+	err := v.pool.QueryRow(context.Background(), `SELECT state FROM river_job
+		WHERE kind = 'drive_backup' AND args->>'tenant_id' = $1 ORDER BY id DESC LIMIT 1`, u.String()).Scan(&state)
+	if !errors.Is(err, pgx.ErrNoRows) {
+		require.NoError(v.t, err)
+	}
+	return state
+}
+
+func (v workerEnv) waitState(u uuid.UUID, want string) {
+	v.t.Helper()
+	require.Eventually(v.t, func() bool { return v.jobState(u) == want }, waitFor, 50*time.Millisecond, "waiting for %s", want)
+}
+
+// The river_job rows and the log, through a real client.
+func TestWorkerUnderRiver(t *testing.T) {
+	pool := migratedPool(t)
+	run := func(name string, f func(*testing.T, workerEnv)) {
+		t.Run(name, func(t *testing.T) { f(t, workerSetup(t, pool)) })
+	}
+
+	run("after needs_reauth and a reconnect, run queues again", func(t *testing.T, v workerEnv) {
+		u := v.connected()
+		v.expireAccess(u)
+		v.stub.set(func(s *stubGoogle) { s.tokenStatus, s.tokenBody = http.StatusBadRequest, `{"error":"invalid_grant"}` })
+		v.start()
+		require.True(t, v.run(u))
+		v.waitState(u, "cancelled")
+		require.Equal(t, "needs_reauth", *v.status(u).LastStatus)
+
+		v.exec(`DELETE FROM calendar_accounts WHERE tenant_id = $1`, u)
+		v.account(u, scopeDrive, "connected")
+		require.True(t, v.run(u), "the cancelled job does not hold the hour")
+		v.waitState(u, "completed")
+		require.Equal(t, "ok", *v.status(u).LastStatus)
+	})
+
+	run("Google's token answer reaches neither the error nor the log", func(t *testing.T, v workerEnv) {
+		logs := captureLogs(t)
+		const secret = "SENTINEL-token-body"
+		u := v.connected()
+		v.expireAccess(u)
+		v.stub.set(func(s *stubGoogle) {
+			s.tokenStatus, s.tokenBody = http.StatusInternalServerError, `{"error":"`+secret+`"}`
+		})
+		_, err := v.google.AccessToken(context.Background(), u)
+		require.ErrorContains(t, err, secret, "the calendar error does carry it")
+
+		direct := v.manual(u)
+		require.Error(t, direct)
+		for err := direct; err != nil; err = errors.Unwrap(err) {
+			require.NotContains(t, fmt.Sprintf("%+v", err), secret)
+		}
+		_, err = v.start().Insert(context.Background(), backup.DriveBackupArgs{TenantID: u, Manual: true}, &river.InsertOpts{MaxAttempts: 1})
+		require.NoError(t, err)
+		v.waitState(u, "discarded")
+		var stored string
+		require.NoError(t, v.pool.QueryRow(context.Background(), `SELECT errors::text FROM river_job WHERE args->>'tenant_id' = $1`, u.String()).Scan(&stored))
+		require.Contains(t, stored, "drive backup: Google token failed")
+		require.NotContains(t, stored, secret)
+		require.Contains(t, logs.String(), "drive backup: Google token failed")
+		for _, private := range []string{secret, u.String(), "rt-secret", "at-secret", "me@gmail.test"} {
+			require.NotContains(t, logs.String(), private)
+		}
+	})
+
+	run("a shutdown leaves the job to run again, even on its last attempt", func(t *testing.T, v workerEnv) {
+		u := v.connected()
+		started := make(chan struct{})
+		v.opts.Export = exportFunc(func(ctx context.Context, _ io.Writer, _ uuid.UUID) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		workers, _ := backup.Jobs(v.pool, v.opts)
+		c, err := river.NewClient(riverpgxv5.New(v.pool), &river.Config{
+			Queues: map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 1}}, Workers: workers, SoftStopTimeout: 50 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		_, err = c.Insert(context.Background(), backup.DriveBackupArgs{TenantID: u, Manual: true}, &river.InsertOpts{MaxAttempts: 1})
+		require.NoError(t, err)
+		stop, err := riverx.Start(context.Background(), c)
+		require.NoError(t, err)
+		<-started
+		stop()
+		require.Equal(t, "available", v.jobState(u))
+		require.Equal(t, "failed", *v.row(u).LastStatus)
+
+		v.opts.Export = exportFunc(smallExport)
+		v.start()
+		v.waitState(u, "completed")
+		require.Equal(t, "ok", *v.row(u).LastStatus)
+	})
+
+	run("the sweep enqueues only due tenants", func(t *testing.T, v workerEnv) {
+		v.exec(`DELETE FROM river_job`)
+		schedule := func(ago any, enabled bool) uuid.UUID {
+			u := v.connected()
+			v.exec(`INSERT INTO drive_backup_settings (tenant_id, enabled, interval_days, last_run_at, last_status)
+				VALUES ($1, $2, 7, now() - $3::interval, 'ok')`, u, enabled, ago)
+			return u
+		}
+		never, old := schedule(nil, true), schedule("8 days", true)
+		schedule("6 days", true)
+		schedule("8 days", false)
+		// Due, but the user's own run is still going when the sweep comes.
+		busy := schedule("9 days", true)
+		started, release := make(chan struct{}), make(chan struct{})
+		v.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, tenant uuid.UUID) error {
+			if tenant == busy {
+				close(started)
+				<-release
+			}
+			return smallExport(ctx, w, tenant)
+		})
+
+		c := v.start()
+		require.True(t, v.run(busy))
+		<-started
+		_, err := c.Insert(context.Background(), backup.SweepArgs{}, nil)
+		require.NoError(t, err)
+		v.waitState(never, "completed")
+		v.waitState(old, "completed")
+		sweeps := v.count(`SELECT count(*) FROM river_job WHERE kind = 'drive_backup_sweep' AND state = 'completed' AND attempt = 1`)
+		close(release)
+		v.waitState(busy, "completed")
+		require.Equal(t, 1, sweeps, "a job already there does not fail the sweep")
+		require.Equal(t, 3, v.count(`SELECT count(*) FROM river_job WHERE kind = 'drive_backup'`))
+		require.Equal(t, 2, v.count(`SELECT count(*) FROM river_job WHERE kind = 'drive_backup' AND NOT (args->>'manual')::boolean`))
+		require.Len(t, v.stub.stored(), 3)
+	})
+}

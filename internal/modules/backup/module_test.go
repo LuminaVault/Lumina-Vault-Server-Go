@@ -85,7 +85,7 @@ func setup(t *testing.T, pool *pgxpool.Pool, clientID string) env {
 		WebReturnOrigins: []string{"https://app.luminavault.fyi"},
 		Endpoints:        calendar.Endpoints{Token: stub.URL + "/token", Revoke: stub.URL + "/revoke", CalendarBase: stub.URL + "/cal"},
 	})
-	// Insert-only, as main.go builds it until there is a worker.
+	// Insert-only: the routes need no worker.
 	queue, err := river.NewClient(riverpgxv5.New(pool), &river.Config{})
 	require.NoError(t, err)
 	e := httpserver.New(config.Config{}, httpserver.Deps{
@@ -452,6 +452,16 @@ func testQueries(t *testing.T, v env) {
 	require.NoError(t, err)
 	require.Equal(t, []uuid.UUID{never}, due)
 
+	// An hour of slack, so a daily backup keeps its hour of the day.
+	v.exec(`DELETE FROM drive_backup_settings`)
+	inside := row(1, "23 hours 1 minute", true)
+	row(1, "22 hours 59 minutes", true)
+	week := row(7, "6 days 23 hours 1 minute", true)
+	row(7, "6 days 22 hours 59 minutes", true)
+	due, err = q.DueTenants(ctx, 10)
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{week, inside}, due)
+
 	// Both write for a user who never saved settings.
 	u := v.user()
 	at, ok, failed, file, size := time.Now(), "ok", "failed", "file-1", int64(42)
@@ -469,8 +479,8 @@ func testQueries(t *testing.T, v env) {
 	require.Equal(t, int64(42), *got.LastBytes)
 	require.Equal(t, "folder-1", *got.FolderID)
 
-	require.NoError(t, q.SetFolder(ctx, db.SetFolderParams{TenantID: never, FolderID: &folder}))
-	got, err = q.GetSettings(ctx, never)
+	require.NoError(t, q.SetFolder(ctx, db.SetFolderParams{TenantID: week, FolderID: &folder}))
+	got, err = q.GetSettings(ctx, week)
 	require.NoError(t, err)
 	require.True(t, got.Enabled, "an upsert keeps the schedule")
 }

@@ -266,3 +266,43 @@ func TestJobArgsAreNotLogged(t *testing.T) {
 	require.Contains(t, logs.String(), "told to panic")
 	require.NotContains(t, logs.String(), secret)
 }
+
+type longArgs struct{}
+
+func (longArgs) Kind() string { return "riverx_long" }
+
+type longWorker struct {
+	river.WorkerDefaults[longArgs]
+}
+
+func (longWorker) Timeout(*river.Job[longArgs]) time.Duration { return MaxJobTimeout }
+
+func (longWorker) Work(context.Context, *river.Job[longArgs]) error { return nil }
+
+// The rescuer runs as soon as the client leads. It must leave alone a job that
+// has used all of MaxJobTimeout and is still saving its result.
+func TestRescuerWaitsForTheLongestJob(t *testing.T) {
+	pool := migrated(t)
+	ctx := context.Background()
+	running := func(ago time.Duration) (id int64) {
+		require.NoError(t, pool.QueryRow(ctx, `INSERT INTO river_job (state, kind, args, max_attempts, attempt, attempted_at, attempted_by)
+			VALUES ('running', 'riverx_long', '{}', 5, 1, now() - make_interval(secs => $1), '{elsewhere}') RETURNING id`, ago.Seconds()).Scan(&id))
+		return id
+	}
+	healthy, finishing, dead := running(90*time.Minute), running(MaxJobTimeout+5*time.Minute), running(MaxJobTimeout+20*time.Minute)
+
+	w := river.NewWorkers()
+	river.AddWorker(w, &longWorker{})
+	c, err := New(pool, w, nil)
+	require.NoError(t, err)
+	stop, err := Start(ctx, c)
+	require.NoError(t, err)
+	defer stop()
+	rescues := func(id int64) (n int) {
+		require.NoError(t, pool.QueryRow(ctx, `SELECT coalesce(cardinality(errors), 0) FROM river_job WHERE id = $1`, id).Scan(&n))
+		return n
+	}
+	require.Eventually(t, func() bool { return rescues(dead) == 1 }, waitFor, 50*time.Millisecond, "the dead job is rescued")
+	require.Zero(t, rescues(healthy))
+	require.Zero(t, rescues(finishing))
+}
