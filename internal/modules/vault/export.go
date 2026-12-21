@@ -46,6 +46,9 @@ const (
 	sigCentralHeader    = 0x02014b50
 	sigDataDescriptor   = 0x08074b50
 	sigEndOfCentralDir  = 0x06054b50
+	localHeaderBytes    = 30 // and the name
+	centralHeaderBytes  = 46 // and the name
+	descriptorBytes     = 16
 	maxZipEntries       = 0xffff
 	swiftISO8601Seconds = "2006-01-02T15:04:05Z"
 )
@@ -177,6 +180,9 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 	if hasRaw {
 		files, err := enumerateRawFiles(rawRoot, since, strict)
 		if err != nil {
+			return err
+		}
+		if err := z.fits(files); err != nil {
 			return err
 		}
 		for _, f := range files {
@@ -483,7 +489,36 @@ type zipEntry struct {
 	descriptor       bool
 }
 
+// fits is ErrExportTooLarge when the archive can't hold files, going by their
+// listed sizes, so that a vault over the limit isn't sent up to it first. It
+// counts what finish does: everything but the end record.
+func (z *zipStream) fits(files []rawFile) error {
+	if n := len(z.entries) + len(files); n > maxZipEntries {
+		return fmt.Errorf("%w: vault export has %d entries, over the zip32 limit", ErrExportTooLarge, n)
+	}
+	total := z.offset
+	for _, e := range z.entries {
+		total += uint64(centralHeaderBytes + len(e.name)) //nolint:gosec // never negative
+	}
+	for _, f := range files {
+		name := len("raw/") + len(f.relativePath)
+		total += uint64(localHeaderBytes+name+descriptorBytes+centralHeaderBytes+name) + uint64(f.size) //nolint:gosec // never negative
+	}
+	if total > maxZipBytes {
+		return fmt.Errorf("%w: vault export exceeds 4 GiB zip32 limit", ErrExportTooLarge)
+	}
+	return nil
+}
+
+// write is ErrExportTooLarge, with nothing written, once b would pass the limit.
 func (z *zipStream) write(b []byte) error {
+	if z.offset+uint64(len(b)) > maxZipBytes {
+		return fmt.Errorf("%w: vault export exceeds 4 GiB zip32 limit", ErrExportTooLarge)
+	}
+	return z.writeUnchecked(b)
+}
+
+func (z *zipStream) writeUnchecked(b []byte) error {
 	z.offset += uint64(len(b))
 	_, err := z.w.Write(b)
 	return err
@@ -543,7 +578,7 @@ func (e *openEntry) write(b []byte) error {
 func (e *openEntry) end() error {
 	e.entry.crc = e.crc
 	e.entry.size = clampUint32(uint64(e.written)) //nolint:gosec // written is never negative
-	descriptor := make([]byte, 0, 16)
+	descriptor := make([]byte, 0, descriptorBytes)
 	descriptor = binary.LittleEndian.AppendUint32(descriptor, sigDataDescriptor)
 	descriptor = binary.LittleEndian.AppendUint32(descriptor, e.entry.crc)
 	descriptor = binary.LittleEndian.AppendUint32(descriptor, e.entry.size)
@@ -605,19 +640,16 @@ func (z *zipStream) finish() error {
 		}
 	}
 	size := z.offset - start
-	if z.offset > maxZipBytes {
-		return fmt.Errorf("%w: vault export exceeds 4 GiB zip32 limit", ErrExportTooLarge)
-	}
 	end := make([]byte, 0, 22)
 	end = binary.LittleEndian.AppendUint32(end, sigEndOfCentralDir)
 	end = binary.LittleEndian.AppendUint16(end, 0)                      // disk
 	end = binary.LittleEndian.AppendUint16(end, 0)                      // disk where the directory starts
 	end = binary.LittleEndian.AppendUint16(end, uint16(len(z.entries))) //nolint:gosec // checked above
 	end = binary.LittleEndian.AppendUint16(end, uint16(len(z.entries))) //nolint:gosec // checked above
-	end = binary.LittleEndian.AppendUint32(end, uint32(size))           //nolint:gosec // checked above
-	end = binary.LittleEndian.AppendUint32(end, uint32(start))          //nolint:gosec // checked above
+	end = binary.LittleEndian.AppendUint32(end, uint32(size))           //nolint:gosec // checked by write
+	end = binary.LittleEndian.AppendUint32(end, uint32(start))          //nolint:gosec // checked by write
 	end = binary.LittleEndian.AppendUint16(end, 0)                      // comment length
-	return z.write(end)
+	return z.writeUnchecked(end)                                        // the limit is on what it points at
 }
 
 // zipNameFlags is the language encoding flag (bit 11) for a name that is not
@@ -638,7 +670,7 @@ func localHeader(name string, dosTime, dosDate uint16, crc, size uint32) []byte 
 	if crc == 0 && size == 0 {
 		flags |= zipFlagDescriptor
 	}
-	out := make([]byte, 0, 30+len(name))
+	out := make([]byte, 0, localHeaderBytes+len(name))
 	out = binary.LittleEndian.AppendUint32(out, sigLocalHeader)
 	out = binary.LittleEndian.AppendUint16(out, zipVersion)
 	out = binary.LittleEndian.AppendUint16(out, flags)
@@ -658,7 +690,7 @@ func (e zipEntry) centralHeader() []byte {
 	if e.descriptor {
 		flags |= zipFlagDescriptor
 	}
-	out := make([]byte, 0, 46+len(e.name))
+	out := make([]byte, 0, centralHeaderBytes+len(e.name))
 	out = binary.LittleEndian.AppendUint32(out, sigCentralHeader)
 	out = binary.LittleEndian.AppendUint16(out, zipVersion) // version made by
 	out = binary.LittleEndian.AppendUint16(out, zipVersion) // version needed
