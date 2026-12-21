@@ -80,6 +80,21 @@ func (m *Module) export(c *echo.Context) error {
 	return nil
 }
 
+// ErrExportTooLarge is returned when the archive would pass a zip32 limit: more
+// than 4 GiB, or more than 65,535 entries.
+var ErrExportTooLarge = errors.New("vault export too large for zip32")
+
+// WriteExport writes the archive GET /v1/vault/export serves (no since filter) for
+// the personal vault of user tenant to w. A zip32 limit failure matches
+// ErrExportTooLarge. An unknown user is the wrapped lookup error.
+func (m *Module) WriteExport(ctx context.Context, w io.Writer, tenant uuid.UUID) error {
+	user, err := m.q.User(ctx, tenant)
+	if err != nil {
+		return fmt.Errorf("vault export: load user: %w", err)
+	}
+	return m.streamExport(ctx, &zipStream{w: w}, user, nil)
+}
+
 func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow, since *time.Time) error {
 	exportedAt := m.now()
 	rawRoot := m.paths.Raw(user.ID)
@@ -409,7 +424,7 @@ func (z *zipStream) write(b []byte) error {
 // claims a descriptor that doesn't exist, and the central directory says otherwise.
 func (z *zipStream) storedEntry(name string, data []byte, modTime time.Time) error {
 	if int64(len(data)) > maxZipBytes {
-		return fmt.Errorf("synthesized entry exceeds zip32 limit: %s", name)
+		return fmt.Errorf("%w: synthesized entry exceeds zip32 limit: %s", ErrExportTooLarge, name)
 	}
 	dosTime, dosDate := dosDateTime(modTime)
 	sum := crc32.ChecksumIEEE(data)
@@ -447,7 +462,7 @@ func (z *zipStream) beginEntry(name string, modTime time.Time) (*openEntry, erro
 func (e *openEntry) write(b []byte) error {
 	e.written += int64(len(b))
 	if e.written > maxZipBytes {
-		return errors.New("synthesized entry exceeds zip32 limit")
+		return fmt.Errorf("%w: synthesized entry exceeds zip32 limit", ErrExportTooLarge)
 	}
 	e.crc = crc32.Update(e.crc, crc32.IEEETable, b)
 	return e.z.write(b)
@@ -472,7 +487,7 @@ func (e *openEntry) end() error {
 // listed stops the export rather than make a corrupt archive.
 func (z *zipStream) fileEntry(name, path string, size int64, modTime time.Time) error {
 	if size > maxZipBytes {
-		return fmt.Errorf("vault entry exceeds 4 GiB zip32 limit: %s", name)
+		return fmt.Errorf("%w: vault entry exceeds 4 GiB zip32 limit: %s", ErrExportTooLarge, name)
 	}
 	entry, err := z.beginEntry(name, modTime)
 	if err != nil {
@@ -509,7 +524,7 @@ func (z *zipStream) fileEntry(name, path string, size int64, modTime time.Time) 
 // Here only this export fails.
 func (z *zipStream) finish() error {
 	if len(z.entries) > maxZipEntries {
-		return fmt.Errorf("vault export has %d entries, over the zip32 limit", len(z.entries))
+		return fmt.Errorf("%w: vault export has %d entries, over the zip32 limit", ErrExportTooLarge, len(z.entries))
 	}
 	start := z.offset
 	for _, e := range z.entries {
@@ -519,7 +534,7 @@ func (z *zipStream) finish() error {
 	}
 	size := z.offset - start
 	if z.offset > maxZipBytes {
-		return errors.New("vault export exceeds 4 GiB zip32 limit")
+		return fmt.Errorf("%w: vault export exceeds 4 GiB zip32 limit", ErrExportTooLarge)
 	}
 	end := make([]byte, 0, 22)
 	end = binary.LittleEndian.AppendUint32(end, sigEndOfCentralDir)

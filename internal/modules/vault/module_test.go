@@ -890,6 +890,23 @@ func TestVaultExport(t *testing.T) {
 		}
 	})
 
+	t.Run("WriteExport writes the archive the route serves", func(t *testing.T) {
+		u := v.user("pro")
+		v.fixClock(t, time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
+		path := v.upload(u, "notes/w.md", "# w")
+		at := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+		v.chat(u, "Writer chat", nil, at, chatMsg{role: "user", content: "hi", at: at})
+		var buf bytes.Buffer
+		require.NoError(t, v.module.WriteExport(context.Background(), &buf, u))
+		got := zipNames(t, buf.Bytes())
+		require.Equal(t, got, zipNames(t, exportOf(u, "").body))
+		require.Equal(t, "# w", got["raw/"+path])
+		require.Len(t, got, 5) // README, SOUL, memories, raw file, one chat
+
+		err := v.module.WriteExport(context.Background(), io.Discard, uuid.New())
+		require.Error(t, err)
+	})
+
 	t.Run("a chat in a space names it", func(t *testing.T) {
 		u := v.user("pro")
 		sp := v.space(u, "trips")
@@ -1453,4 +1470,9 @@ func TestResponsesConformToSpec(t *testing.T) {
 		out.SetBodyBytes(r.body)
 		require.NoError(t, openapi3filter.ValidateResponse(ctx, out), "%s %s: %s", c.method, c.path, r.body)
 	}
+}
+
+func TestZipStreamTooManyEntriesIsErrExportTooLarge(t *testing.T) {
+	z := &zipStream{w: io.Discard, entries: make([]zipEntry, maxZipEntries+1)}
+	require.ErrorIs(t, z.finish(), ErrExportTooLarge)
 }
