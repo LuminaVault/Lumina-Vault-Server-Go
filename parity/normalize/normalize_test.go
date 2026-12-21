@@ -79,3 +79,17 @@ func TestTextPlaceholdersInsideStrings(t *testing.T) {
 	require.Equal(t, "id: <uuid#1:lower>\nat: <ts:iso-s>\n", n.Text("id: a11ce000-0000-4000-8000-000000000001\nat: 2026-01-01T00:00:00Z\n"))
 	require.Equal(t, "2026-01-01T00:00:00Z", n.UUIDs("2026-01-01T00:00:00Z"))
 }
+
+// A zip step's body is built in Go, not parsed, so its ignores go through Blank.
+func TestBlankZipBody(t *testing.T) {
+	v, err := normalize.Blank(map[string]any{"size": 1, "entries": []any{"x"}}, []string{"$.entries", "$.size"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"size": normalize.Ignored, "entries": normalize.Ignored}, v)
+
+	v, err = normalize.Blank(map[string]any{"size": 1}, nil)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"size": 1}, v)
+
+	_, err = normalize.Blank(map[string]any{}, []string{"not a path"})
+	require.Error(t, err)
+}

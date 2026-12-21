@@ -52,6 +52,16 @@ func (n *Normalizer) Body(raw []byte, ignore []string) (any, error) {
 	if err := dec.Decode(&v); err != nil || dec.More() {
 		return string(raw), nil //nolint:nilerr // non-JSON bodies compare as text
 	}
+	v, err := Blank(v, ignore)
+	if err != nil {
+		return nil, err
+	}
+	return n.Value(v), nil
+}
+
+// Blank replaces the value at each ignore path with Ignored. Body runs it on a
+// parsed body; a zip step's body, built in Go, goes through it directly.
+func Blank(v any, ignore []string) (any, error) {
 	for _, p := range ignore {
 		steps, err := parsePath(p)
 		if err != nil {
@@ -59,7 +69,7 @@ func (n *Normalizer) Body(raw []byte, ignore []string) (any, error) {
 		}
 		v = blank(v, steps)
 	}
-	return n.Value(v), nil
+	return v, nil
 }
 
 // Value normalizes an already-decoded JSON value.

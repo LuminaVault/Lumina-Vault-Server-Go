@@ -1,5 +1,11 @@
 # Export. Trial gets 3 in 5 minutes and free 1, so the steps are counted.
 module: vault
+# Go-only since 2026-12-21 (export v2: README.md, conversations/, agent-rooms/,
+# every memory field). Swift's archive has none of them, so the archive's
+# entries and size are not compared; status, headers and the rate limits still
+# are. The steps stay because the 429 steps count the exports before them. The
+# archive's contents are pinned by TestVaultExport and TestEncodeExportMemory.
+ignore: ["$.entries", "$.size"]
 steps:
   - name: no token
     request: {method: GET, path: /v1/vault/export}
