@@ -26,11 +26,15 @@ type Purpose int
 const (
 	PurposeCalendar Purpose = iota
 	PurposeGmail
+	PurposeDrive
 )
 
 func (p Purpose) scope() string {
-	if p == PurposeGmail {
+	switch p {
+	case PurposeGmail:
 		return scopeGmailConnect
+	case PurposeDrive:
+		return scopeDriveConnect
 	}
 	return scopeCalendarConnect
 }
@@ -38,6 +42,7 @@ func (p Purpose) scope() string {
 const (
 	appCallbackBase      = "luminavault://oauth/google-calendar"
 	gmailAppCallbackBase = "luminavault://oauth/google-gmail"
+	driveAppCallbackBase = "luminavault://oauth/google-drive"
 	sessionTTL           = 600 * time.Second
 )
 
@@ -103,6 +108,13 @@ type GmailStatus struct {
 	NeedsReauth       bool
 	AccountEmail      *string
 	CalendarConnected bool
+}
+
+// DriveStatus is the Drive half of the shared grant, read like GmailStatus.
+type DriveStatus struct {
+	Connected    bool
+	NeedsReauth  bool
+	AccountEmail *string
 }
 
 // Google holds the Google side of the module: GoogleCalendarOAuthService with
@@ -208,15 +220,42 @@ func (g *Google) GmailStatus(ctx context.Context, tenant uuid.UUID) (GmailStatus
 	return out, nil
 }
 
+// DriveStatus is GmailStatus for Drive.
+func (g *Google) DriveStatus(ctx context.Context, tenant uuid.UUID) (DriveStatus, error) {
+	a, err := g.account(ctx, tenant)
+	if err != nil || a == nil || !grants(&a.Scope, scopeDriveFile) {
+		return DriveStatus{}, err
+	}
+	return DriveStatus{
+		Connected:    a.Status == "connected",
+		NeedsReauth:  a.Status == "needs_reauth",
+		AccountEmail: a.AccountEmail,
+	}, nil
+}
+
+// DisconnectDrive stops backing up. When the same grant also serves Calendar
+// or Gmail, only the Drive scope goes; otherwise the whole grant is revoked.
+func (g *Google) DisconnectDrive(ctx context.Context, tenant uuid.UUID) error {
+	a, err := g.account(ctx, tenant)
+	if err != nil || a == nil {
+		return err
+	}
+	if servesOtherThan(a.Scope, scopeDriveFile) {
+		return g.q.SetAccountScope(ctx, db.SetAccountScopeParams{TenantID: tenant, Scope: withoutDrive(a.Scope), Now: g.now()})
+	}
+	g.revokeRemote(ctx, tenant)
+	return g.q.DeleteGoogleAccount(ctx, tenant)
+}
+
 // DisconnectGmail stops reading mail. When the same grant also serves
-// Calendar, Google has no per-scope revoke, so the scope is dropped locally
-// and Calendar stays. Otherwise the whole grant is revoked and the row deleted.
+// Calendar or Drive, Google has no per-scope revoke, so the scope is dropped locally
+// and the others stay. Otherwise the whole grant is revoked and the row deleted.
 func (g *Google) DisconnectGmail(ctx context.Context, tenant uuid.UUID) error {
 	a, err := g.account(ctx, tenant)
 	if err != nil || a == nil {
 		return err
 	}
-	if grants(&a.Scope, scopeCalendarEvents) {
+	if servesOtherThan(a.Scope, scopeGmailReadonly) {
 		return g.q.SetAccountScope(ctx, db.SetAccountScopeParams{TenantID: tenant, Scope: withoutGmail(a.Scope), Now: g.now()})
 	}
 	g.revokeRemote(ctx, tenant)
@@ -224,8 +263,8 @@ func (g *Google) DisconnectGmail(ctx context.Context, tenant uuid.UUID) error {
 }
 
 // Disconnect revokes and forgets, and purges the tenant's cached Google events
-// whatever state the grant was in. If the grant also serves Gmail, only the
-// Calendar scope goes.
+// whatever state the grant was in. If the grant also serves Gmail or Drive,
+// only the Calendar scope goes.
 func (g *Google) Disconnect(ctx context.Context, tenant uuid.UUID) error {
 	a, err := g.account(ctx, tenant)
 	if err != nil {
@@ -233,7 +272,7 @@ func (g *Google) Disconnect(ctx context.Context, tenant uuid.UUID) error {
 	}
 	switch {
 	case a == nil:
-	case grants(&a.Scope, scopeGmailReadonly):
+	case servesOtherThan(a.Scope, scopeCalendarEvents):
 		if err := g.q.SetAccountScopeClearSyncToken(ctx, db.SetAccountScopeClearSyncTokenParams{TenantID: tenant, Scope: withoutCalendar(a.Scope), Now: g.now()}); err != nil {
 			return err
 		}
@@ -293,6 +332,8 @@ func (g *Google) handleCallback(ctx context.Context, state string, code, callbac
 		base = *sess.returnTo
 	case sess.purpose == PurposeGmail:
 		base = gmailAppCallbackBase
+	case sess.purpose == PurposeDrive:
+		base = driveAppCallbackBase
 	}
 	if callbackErr != nil {
 		slog.InfoContext(ctx, "calendar oauth declined", "error", *callbackErr)

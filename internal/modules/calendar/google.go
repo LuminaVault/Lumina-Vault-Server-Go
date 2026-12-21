@@ -10,6 +10,7 @@ import (
 	"lumina/internal/swiftstr"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -39,6 +40,11 @@ const (
 	scopeCalendarEvents  = "https://www.googleapis.com/auth/calendar.events"
 	// scopeGmailConnect relies on include_granted_scopes=true to fold in Calendar.
 	scopeGmailConnect = scopeGmailReadonly + " openid email"
+	// scopeDriveFile is the per-file Drive scope the backup uses.
+	scopeDriveFile = "https://www.googleapis.com/auth/drive.file"
+	// scopeDriveConnect relies on include_granted_scopes=true like Gmail.
+	scopeDriveConnect = scopeDriveFile + " openid email"
+	scopeDriveFull    = "https://www.googleapis.com/auth/drive"
 )
 
 // grants is GoogleCalendarOAuthClient.grants: whether a space-separated OAuth
@@ -62,6 +68,8 @@ func grants(scope *string, wanted string) bool {
 		return granted["https://mail.google.com/"] || granted["https://www.googleapis.com/auth/gmail.modify"]
 	case scopeCalendarEvents:
 		return granted["https://www.googleapis.com/auth/calendar"]
+	case scopeDriveFile:
+		return granted[scopeDriveFull]
 	}
 	return false
 }
@@ -92,6 +100,26 @@ func withoutCalendar(scope string) string {
 		scope = removeScope(s, scope)
 	}
 	return scope
+}
+
+// withoutDrive drops the Drive scopes from a grant.
+func withoutDrive(scope string) string {
+	for _, s := range []string{scopeDriveFile, scopeDriveFull} {
+		scope = removeScope(s, scope)
+	}
+	return scope
+}
+
+// servesOtherThan reports whether the grant still serves Calendar, Gmail or
+// Drive once the dropped scopes are set aside. Google has no per-scope revoke,
+// so the whole grant is revoked only when this is false.
+func servesOtherThan(scope string, dropped ...string) bool {
+	for _, s := range []string{scopeCalendarEvents, scopeGmailReadonly, scopeDriveFile} {
+		if !slices.Contains(dropped, s) && grants(&scope, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // tokenResponse is GoogleCalendarOAuthClient.TokenResponse.
