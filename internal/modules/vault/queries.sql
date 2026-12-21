@@ -30,7 +30,9 @@ ORDER BY path
 LIMIT $2;
 
 -- name: ExportMemories :many
-SELECT id, content, tags, created_at FROM memories
+SELECT id, content, tags, created_at, kind, review_state, space_id, origin_kind, origin_provider,
+       origin_conversation_message_id, source_vault_file_id, updated_at
+FROM memories
 WHERE tenant_id = $1 AND (sqlc.narg('since')::timestamptz IS NULL OR created_at >= sqlc.narg('since')::timestamptz)
 ORDER BY created_at ASC, id ASC
 OFFSET $2 LIMIT $3;

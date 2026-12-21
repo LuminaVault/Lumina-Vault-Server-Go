@@ -77,7 +77,9 @@ func (q *Queries) DanglingLinks(ctx context.Context, tenantID uuid.UUID) ([]Dang
 }
 
 const exportMemories = `-- name: ExportMemories :many
-SELECT id, content, tags, created_at FROM memories
+SELECT id, content, tags, created_at, kind, review_state, space_id, origin_kind, origin_provider,
+       origin_conversation_message_id, source_vault_file_id, updated_at
+FROM memories
 WHERE tenant_id = $1 AND ($4::timestamptz IS NULL OR created_at >= $4::timestamptz)
 ORDER BY created_at ASC, id ASC
 OFFSET $2 LIMIT $3
@@ -91,10 +93,18 @@ type ExportMemoriesParams struct {
 }
 
 type ExportMemoriesRow struct {
-	ID        uuid.UUID
-	Content   string
-	Tags      []string
-	CreatedAt *time.Time
+	ID                          uuid.UUID
+	Content                     string
+	Tags                        []string
+	CreatedAt                   *time.Time
+	Kind                        *string
+	ReviewState                 string
+	SpaceID                     *uuid.UUID
+	OriginKind                  string
+	OriginProvider              *string
+	OriginConversationMessageID *uuid.UUID
+	SourceVaultFileID           *uuid.UUID
+	UpdatedAt                   *time.Time
 }
 
 func (q *Queries) ExportMemories(ctx context.Context, arg ExportMemoriesParams) ([]ExportMemoriesRow, error) {
@@ -116,6 +126,14 @@ func (q *Queries) ExportMemories(ctx context.Context, arg ExportMemoriesParams) 
 			&i.Content,
 			&i.Tags,
 			&i.CreatedAt,
+			&i.Kind,
+			&i.ReviewState,
+			&i.SpaceID,
+			&i.OriginKind,
+			&i.OriginProvider,
+			&i.OriginConversationMessageID,
+			&i.SourceVaultFileID,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}

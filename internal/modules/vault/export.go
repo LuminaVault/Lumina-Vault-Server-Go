@@ -193,16 +193,22 @@ func sinceParam(since *time.Time) pgtype.Timestamptz {
 	return pgtype.Timestamptz{Time: *since, Valid: true}
 }
 
-// encodeExportMemory is what Swift's JSONEncoder writes for MemoryExportRow with
-// sortedKeys, withoutEscapingSlashes and iso8601 dates: nil keys left out.
+// encodeExportMemory writes one memory as Swift's JSONEncoder would with
+// sortedKeys, withoutEscapingSlashes and iso8601 dates. Export v2 adds every
+// memory field past Swift's four; nil and empty values are left out.
 func encodeExportMemory(row db.ExportMemoriesRow) string {
 	var b strings.Builder
 	b.WriteString(`{"content":`)
 	writeSwiftJSONString(&b, row.Content)
-	if row.CreatedAt != nil {
-		b.WriteString(`,"createdAt":"` + row.CreatedAt.UTC().Format(swiftISO8601Seconds) + `"`)
-	}
+	writeExportTime(&b, "createdAt", row.CreatedAt)
 	b.WriteString(`,"id":"` + ids.Upper(row.ID) + `"`)
+	writeExportString(&b, "kind", derefString(row.Kind))
+	writeExportUUID(&b, "originConversationMessageId", row.OriginConversationMessageID)
+	writeExportString(&b, "originKind", row.OriginKind)
+	writeExportString(&b, "originProvider", derefString(row.OriginProvider))
+	writeExportString(&b, "reviewState", row.ReviewState)
+	writeExportUUID(&b, "sourceVaultFileId", row.SourceVaultFileID)
+	writeExportUUID(&b, "spaceId", row.SpaceID)
 	if row.Tags != nil {
 		b.WriteString(`,"tags":[`)
 		for i, tag := range row.Tags {
@@ -213,8 +219,36 @@ func encodeExportMemory(row db.ExportMemoriesRow) string {
 		}
 		b.WriteByte(']')
 	}
+	writeExportTime(&b, "updatedAt", row.UpdatedAt)
 	b.WriteByte('}')
 	return b.String()
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func writeExportString(b *strings.Builder, key, value string) {
+	if value == "" {
+		return
+	}
+	b.WriteString(`,"` + key + `":`)
+	writeSwiftJSONString(b, value)
+}
+
+func writeExportUUID(b *strings.Builder, key string, id *uuid.UUID) {
+	if id != nil {
+		b.WriteString(`,"` + key + `":"` + ids.Upper(*id) + `"`)
+	}
+}
+
+func writeExportTime(b *strings.Builder, key string, t *time.Time) {
+	if t != nil {
+		b.WriteString(`,"` + key + `":"` + t.UTC().Format(swiftISO8601Seconds) + `"`)
+	}
 }
 
 // writeSwiftJSONString escapes as Foundation does: quote, backslash, control

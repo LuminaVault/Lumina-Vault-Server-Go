@@ -785,6 +785,19 @@ func TestVaultExport(t *testing.T) {
 		require.NotContains(t, names, "raw/SOUL.md")
 	})
 
+	t.Run("memories carry kind and origin", func(t *testing.T) {
+		u := v.user("pro")
+		_, err := v.pool.Exec(context.Background(), `INSERT INTO memories (id, tenant_id, content, created_at, kind, origin_kind, review_state)
+			VALUES ($1, $2, 'm', now(), 'fact', 'chat', 'auto')`, uuid.New(), u)
+		require.NoError(t, err)
+		var rows []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(zipNames(t, exportOf(u, "").body)["memories.json"]), &rows))
+		require.Len(t, rows, 1)
+		require.Equal(t, "fact", rows[0]["kind"])
+		require.Equal(t, "chat", rows[0]["originKind"])
+		require.Equal(t, "auto", rows[0]["reviewState"])
+	})
+
 	t.Run("memories page past one page and keep their order", func(t *testing.T) {
 		u := v.user("pro")
 		ctx := context.Background()
@@ -847,6 +860,18 @@ func TestEncodeExportMemory(t *testing.T) {
 	require.Equal(t,
 		"{\"content\":\"a\\\"b\\\\c/d\\n\\t\\r\\b\\f\\u0001  café <&>\",\"createdAt\":\"2026-01-02T03:04:05Z\",\"id\":\"A11CE000-0000-4000-8000-000000000001\",\"tags\":[\"x\",\"y/z\"]}",
 		encodeExportMemory(db.ExportMemoriesRow{ID: id, Content: "a\"b\\c/d\n\t\r\b\f\x01  café <&>", CreatedAt: &at, Tags: []string{"x", "y/z"}}))
+	kind, provider := "decision", "anthropic"
+	msg := uuid.MustParse("b0b00000-0000-4000-8000-000000000002")
+	file := uuid.MustParse("f11e0000-0000-4000-8000-000000000003")
+	space := uuid.MustParse("5bace000-0000-4000-8000-000000000004")
+	updated := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+	full := db.ExportMemoriesRow{
+		ID: id, Content: "c", CreatedAt: &at, Tags: []string{"x"}, Kind: &kind, ReviewState: "auto", SpaceID: &space,
+		OriginKind: "chat", OriginProvider: &provider, OriginConversationMessageID: &msg, SourceVaultFileID: &file, UpdatedAt: &updated,
+	}
+	require.Equal(t,
+		`{"content":"c","createdAt":"2026-01-02T03:04:05Z","id":"A11CE000-0000-4000-8000-000000000001","kind":"decision","originConversationMessageId":"B0B00000-0000-4000-8000-000000000002","originKind":"chat","originProvider":"anthropic","reviewState":"auto","sourceVaultFileId":"F11E0000-0000-4000-8000-000000000003","spaceId":"5BACE000-0000-4000-8000-000000000004","tags":["x"],"updatedAt":"2026-01-03T00:00:00Z"}`,
+		encodeExportMemory(full))
 	require.Equal(t, `{"content":"","id":"A11CE000-0000-4000-8000-000000000001"}`, encodeExportMemory(db.ExportMemoriesRow{ID: id}))
 	require.Equal(t, `{"content":"","id":"A11CE000-0000-4000-8000-000000000001","tags":[]}`, encodeExportMemory(db.ExportMemoriesRow{ID: id, Tags: []string{}}))
 }
