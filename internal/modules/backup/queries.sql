@@ -9,7 +9,7 @@ SET enabled = EXCLUDED.enabled, interval_days = EXCLUDED.interval_days, updated_
 RETURNING *;
 
 -- DueTenants are the enabled users with no good run within their interval and
--- no recent run of any kind, never-run first. After a run that a day may have
+-- no recent failed one, never-run first. After a run that a day may have
 -- put right, recent is a day. After quota and too_large it is the interval: a
 -- daily try would build the whole export for nothing. The hour of slack
 -- (dueSlack in worker.go) is one sweep: without it a daily backup would slip an
@@ -21,7 +21,7 @@ RETURNING *;
 SELECT s.tenant_id FROM drive_backup_settings s
 WHERE s.enabled
   AND (s.last_ok_at IS NULL OR s.last_ok_at <= NOW() - make_interval(days => s.interval_days) + INTERVAL '1 hour')
-  AND (s.last_run_at IS NULL OR s.last_run_at <= NOW() + INTERVAL '1 hour' - make_interval(days =>
+  AND (s.last_run_at IS NULL OR s.last_status = 'ok' OR s.last_run_at <= NOW() + INTERVAL '1 hour' - make_interval(days =>
       CASE WHEN s.last_status IN ('failed', 'needs_reauth', 'not_connected') THEN LEAST(s.interval_days, 1) ELSE s.interval_days END))
   AND NOT EXISTS (
       SELECT 1 FROM river_job j
@@ -50,7 +50,7 @@ INSERT INTO drive_backup_settings (tenant_id, folder_id)
 VALUES (sqlc.arg(tenant_id), sqlc.narg(folder_id))
 ON CONFLICT (tenant_id) DO UPDATE SET folder_id = EXCLUDED.folder_id, updated_at = NOW();
 
--- Disable stops the schedule and forgets the folder: the next Google account
--- connected may be a different one.
+-- Disable stops the schedule and forgets the folder and the last good run: the
+-- next Google account connected may be a different one, with no copy in it.
 -- name: Disable :exec
-UPDATE drive_backup_settings SET enabled = false, folder_id = NULL, updated_at = NOW() WHERE tenant_id = $1;
+UPDATE drive_backup_settings SET enabled = false, folder_id = NULL, last_ok_at = NULL, updated_at = NOW() WHERE tenant_id = $1;

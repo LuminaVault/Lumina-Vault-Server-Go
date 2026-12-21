@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 )
 
 func newClient(t *testing.T, h http.Handler) (*Client, *int32) {
@@ -189,6 +191,54 @@ func TestUploadZipInChunks(t *testing.T) {
 	}
 	if !bytes.Equal(kept, data) {
 		t.Error("stored bytes differ from the input")
+	}
+}
+
+// A database connection that drops gives an error matching io.ErrUnexpectedEOF.
+// Taken for the end, it would finish a cut-off file.
+func TestUploadZipNeverFinishesAFailedInput(t *testing.T) {
+	for name, fail := range map[string]error{
+		"wrapped EOF":            fmt.Errorf("export: %w", io.EOF),
+		"wrapped unexpected EOF": fmt.Errorf("export: %w", io.ErrUnexpectedEOF),
+		"bare unexpected EOF":    io.ErrUnexpectedEOF,
+		"another error":          errors.New("export"),
+	} {
+		for _, n := range []int{0, 100, ChunkSize, ChunkSize + 1, ChunkSize + 100} {
+			t.Run(name+" after "+strconv.Itoa(n), func(t *testing.T) {
+				s := &uploadStub{}
+				c, _ := newClient(t, s.handler(t, keepAll))
+				in := io.MultiReader(bytes.NewReader(patterned(n)), iotest.ErrReader(fail))
+				_, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", in)
+				if !errors.Is(err, fail) {
+					t.Errorf("error %v, want %v", err, fail)
+				}
+				puts, _ := s.snapshot()
+				for _, p := range puts {
+					if !strings.HasSuffix(p.rng, "/*") {
+						t.Errorf("sent the final chunk %q", p.rng)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A reader may give its last bytes and io.EOF together.
+func TestUploadZipDataWithEOF(t *testing.T) {
+	for _, n := range []int{100, ChunkSize, ChunkSize + 1, ChunkSize + 100} {
+		s := &uploadStub{}
+		c, _ := newClient(t, s.handler(t, keepAll))
+		data := patterned(n)
+		_, size, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", iotest.DataErrReader(bytes.NewReader(data)))
+		puts, kept := s.snapshot()
+		if err != nil || size != int64(n) || !bytes.Equal(kept, data) {
+			t.Errorf("%d bytes: size %d, kept %d, %v", n, size, len(kept), err)
+		}
+		for _, p := range puts {
+			if p.n > ChunkSize {
+				t.Errorf("%d bytes: a PUT of %d", n, p.n)
+			}
+		}
 	}
 }
 

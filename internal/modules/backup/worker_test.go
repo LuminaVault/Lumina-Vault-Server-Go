@@ -279,10 +279,13 @@ func TestWorker(t *testing.T) {
 		{"over the zip limits is too_large", testTooLarge},
 		{"an unknown error is failed and retried", testUnknownError},
 		{"a failed export is failed and uploads nothing", testExportFails},
+		{"an export that fails like an end of file is failed", testExportEOF},
+		{"the uploader never sees an end of file for a failed export", testExportErrorIsNoEOF},
 		{"a panicking export is failed", testExportPanics},
 		{"a failed upload ends the export", testUploadFailureEndsExport},
 		{"a disabled tenant's scheduled run does nothing, a manual one runs", testDisabled},
 		{"a scheduled run after a good one does nothing", testNotDueAnyMore},
+		{"another account after a disconnect is due at once", testDueAfterReconnect},
 		{"a deleted user is cancelled", testUserGone},
 		{"two runs at once make one upload", testConcurrentRuns},
 		{"a panic and a cancelled context release the lock", testLockReleased},
@@ -488,6 +491,60 @@ func testExportFails(t *testing.T, v workerEnv) {
 	require.Empty(t, v.stub.stored())
 }
 
+// pgx's error for a lost connection matches io.ErrUnexpectedEOF.
+func testExportEOF(t *testing.T, v workerEnv) {
+	u := v.connected()
+	require.NoError(t, v.manual(u))
+	v.exec(`UPDATE drive_backup_settings SET keep = 1 WHERE tenant_id = $1`, u)
+	good, before := v.stub.stored(), v.row(u)
+	for name, fail := range map[string]error{
+		"bare EOF":               io.EOF,
+		"wrapped EOF":            fmt.Errorf("read memories: %w", io.EOF),
+		"bare unexpected EOF":    io.ErrUnexpectedEOF,
+		"wrapped unexpected EOF": fmt.Errorf("read memories: %w", io.ErrUnexpectedEOF),
+	} {
+		v.exec(`UPDATE drive_backup_settings SET last_status = NULL WHERE tenant_id = $1`, u)
+		v.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, _ uuid.UUID) error {
+			if err := smallExport(ctx, w, u); err != nil {
+				return err
+			}
+			return fail
+		})
+		requireRetried(t, v.manual(u), "drive backup: export failed")
+		row := v.row(u)
+		require.Equal(t, "failed", *row.LastStatus, name)
+		require.Equal(t, before.LastOkAt, row.LastOkAt, name)
+		require.Equal(t, good, v.stub.stored(), "%s: nothing finished, nothing pruned", name)
+	}
+}
+
+// readingDrive keeps the error its input ended with.
+type readingDrive struct {
+	backup.Drive
+	err *error
+}
+
+func (d readingDrive) UploadZip(_ context.Context, _, _ string, r io.Reader) (string, int64, error) {
+	_, *d.err = io.Copy(io.Discard, r)
+	return "", 0, errors.New("not uploaded")
+}
+
+// The worker does not rely on the uploader to tell these from the end.
+func testExportErrorIsNoEOF(t *testing.T, v workerEnv) {
+	u := v.connected()
+	var got error
+	drive := v.opts.Drive
+	v.opts.Drive = func(token backup.TokenFunc) backup.Drive { return readingDrive{drive(token), &got} }
+	for _, fail := range []error{io.EOF, io.ErrUnexpectedEOF, fmt.Errorf("x: %w", io.EOF), fmt.Errorf("x: %w", io.ErrUnexpectedEOF), fmt.Errorf("x: %w", vault.ErrExportTooLarge)} {
+		v.opts.Export = exportFunc(func(context.Context, io.Writer, uuid.UUID) error { return fail })
+		require.Error(t, v.manual(u))
+		require.Error(t, got, "%v", fail)
+		require.NotErrorIs(t, got, io.EOF)
+		require.NotErrorIs(t, got, io.ErrUnexpectedEOF)
+		require.Equal(t, errors.Is(fail, vault.ErrExportTooLarge), errors.Is(got, vault.ErrExportTooLarge))
+	}
+}
+
 func testExportPanics(t *testing.T, v workerEnv) {
 	u := v.connected()
 	v.opts.Export = exportFunc(func(context.Context, io.Writer, uuid.UUID) error { panic("SECRET in a panic") })
@@ -553,6 +610,26 @@ func testNotDueAnyMore(t *testing.T, v workerEnv) {
 	require.NoError(t, scheduled(), "a retry goes ahead: the run just now failed, and the good one is old")
 	require.NoError(t, v.manual(u), "so does a run the user asked for")
 	require.Len(t, v.stub.stored(), 3)
+}
+
+func testDueAfterReconnect(t *testing.T, v workerEnv) {
+	due := func(u uuid.UUID) bool {
+		tenants, err := db.New(v.pool).DueTenants(context.Background(), 1000)
+		require.NoError(t, err)
+		return slices.Contains(tenants, u)
+	}
+	u := v.connected()
+	require.Equal(t, http.StatusOK, v.put(u, `{"enabled":true,"intervalDays":30}`).code)
+	require.NoError(t, v.manual(u))
+	require.False(t, due(u))
+
+	require.Equal(t, http.StatusNoContent, v.do(u, http.MethodDelete, path, "").code)
+	v.account(u, scopeDrive, "connected")
+	require.False(t, due(u), "the schedule is still off")
+	require.Equal(t, http.StatusOK, v.put(u, `{"enabled":true,"intervalDays":30}`).code)
+	require.True(t, due(u))
+	require.NoError(t, v.work(context.Background(), u, false), "the worker agrees")
+	require.False(t, due(u))
 }
 
 func testUserGone(t *testing.T, v workerEnv) {
@@ -775,8 +852,8 @@ func TestWorkerUnderRiver(t *testing.T) {
 		v.exec(`DELETE FROM drive_backup_settings`)
 		schedule := func(ago any, enabled bool) uuid.UUID {
 			u := v.connected()
-			v.exec(`INSERT INTO drive_backup_settings (tenant_id, enabled, interval_days, last_run_at, last_status)
-				VALUES ($1, $2, 7, now() - $3::interval, 'ok')`, u, enabled, ago)
+			v.exec(`INSERT INTO drive_backup_settings (tenant_id, enabled, interval_days, last_run_at, last_ok_at, last_status)
+				VALUES ($1, $2, 7, now() - $3::interval, now() - $3::interval, 'ok')`, u, enabled, ago)
 			return u
 		}
 		never, old := schedule(nil, true), schedule("8 days", true)

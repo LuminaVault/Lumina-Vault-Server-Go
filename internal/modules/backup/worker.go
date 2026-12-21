@@ -61,6 +61,7 @@ var (
 	errNeedsReauth  = errors.New("drive backup: Google needs a reconnect")
 	errNotConnected = errors.New("drive backup: Google Drive is not connected")
 	errQuota        = errors.New("drive backup: the Drive is full")
+	errExport       = errors.New("drive backup: export failed")
 	errTooLarge     = errors.New("drive backup: the export is over 4 GiB")
 )
 
@@ -259,19 +260,27 @@ func (w *Worker) upload(ctx context.Context, drive Drive, tenant uuid.UUID, fold
 	return drive.UploadZip(ctx, folder, name, pr)
 }
 
+// writeExport's error ends the pipe the uploader reads. It keeps no cause but
+// ErrExportTooLarge: a lost database connection gives one that matches
+// io.ErrUnexpectedEOF, and an uploader that took it for the end of the input
+// would finish a cut-off zip.
 func (w *Worker) writeExport(ctx context.Context, out io.Writer, tenant uuid.UUID) (err error) {
 	defer func() {
 		// River recovers panics on its own goroutine only; here one would end
 		// the server. Its value could name a file, so only the stack is logged.
 		if recover() != nil {
 			slog.ErrorContext(ctx, "drive backup: export panicked", "stack", string(debug.Stack()))
-			err = &stepError{"export", errors.New("panic")}
+			err = &stepError{"export", errExport}
 		}
 	}()
-	if err := w.export.WriteExport(ctx, out, tenant); err != nil {
-		return &stepError{"export", err}
+	err = w.export.WriteExport(ctx, out, tenant)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, vault.ErrExportTooLarge):
+		return &stepError{"export", vault.ErrExportTooLarge}
 	}
-	return nil
+	return &stepError{"export", errExport}
 }
 
 // finishFailed records a run that uploaded nothing and says whether River

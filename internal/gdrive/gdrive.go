@@ -212,8 +212,26 @@ func (c *Client) EnsureFolder(ctx context.Context, folderID, name string) (strin
 	return created.ID, nil
 }
 
+// fill reads until buf is full or r ends. Only io.EOF itself is the end: an
+// error that wraps it, or io.ErrUnexpectedEOF, is a failure of whatever feeds r.
+// io.ReadFull can't be used, because it reports a short read as the latter.
+func fill(r io.Reader, buf []byte) (n int, eof bool, err error) {
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err == io.EOF { //nolint:errorlint // identity is the point
+			return n, true, nil
+		}
+		if err != nil {
+			return n, false, err
+		}
+	}
+	return n, false, nil
+}
+
 // UploadZip streams r to Drive with a resumable upload, ChunkSize bytes at a
-// time, and returns the new file's id and size.
+// time, and returns the new file's id and size. If r fails, the upload is left
+// unfinished and Drive has no file.
 func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Reader) (string, int64, error) {
 	meta, err := json.Marshal(map[string]any{"name": name, "parents": []string{folderID}, "mimeType": zipMime})
 	if err != nil {
@@ -244,17 +262,17 @@ func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Read
 	have := 0                        // unsent bytes at buf[:have]
 	var off int64                    // bytes the server has kept so far
 	stalls := 0
+	eof := false
 	for {
-		n, rerr := io.ReadFull(r, buf[have:])
-		have += n
-		final := false
-		switch {
-		case rerr == nil:
-		case errors.Is(rerr, io.EOF), errors.Is(rerr, io.ErrUnexpectedEOF):
-			final = true
-		default:
-			return "", 0, fmt.Errorf("gdrive upload: read input: %w", rerr)
+		if !eof {
+			var n int
+			n, eof, err = fill(r, buf[have:])
+			if err != nil {
+				return "", 0, fmt.Errorf("gdrive upload: read input: %w", err)
+			}
+			have += n
 		}
+		final := eof && have <= ChunkSize
 		chunk := buf[:have]
 		if !final {
 			chunk = buf[:ChunkSize]
