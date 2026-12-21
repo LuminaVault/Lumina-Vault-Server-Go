@@ -11,8 +11,6 @@ import (
 // defaultIntervalDays is the table's default, for a user with no row.
 const defaultIntervalDays = 7
 
-func validInterval(days int) bool { return days == 1 || days == 7 || days == 30 }
-
 // statusOf joins the Drive grant with the settings row. A nil row is a user
 // who never saved settings or ran a backup.
 func statusOf(drive calendar.DriveStatus, row *db.DriveBackupSetting) DriveBackupStatus {
@@ -26,11 +24,14 @@ func statusOf(drive calendar.DriveStatus, row *db.DriveBackupSetting) DriveBacku
 		return out
 	}
 	out.Enabled = row.Enabled
-	out.IntervalDays = int(row.IntervalDays)
+	out.IntervalDays = DriveBackupIntervalDays(row.IntervalDays)
 	if row.LastRunAt != nil {
 		out.LastRunAt = &wire.Time{Time: *row.LastRunAt}
 	}
-	out.LastStatus = row.LastStatus
+	out.LastStatus = (*DriveBackupStatusLastStatus)(row.LastStatus)
+	if row.LastOkAt != nil {
+		out.LastOkAt = &wire.Time{Time: *row.LastOkAt}
+	}
 	out.LastBytes = row.LastBytes
 	return out
 }

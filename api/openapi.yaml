@@ -3554,6 +3554,14 @@ paths:
         `/v1/calendar/oauth/callback`, which 303s to
         `luminavault://oauth/google-drive?status=ok` (iOS) or to `returnTo`
         with `status=ok|error&reason=…` (web).
+
+        Calendar, Gmail and Drive share one Google account per user. If the
+        person picks another account than the one connected, nothing changes
+        and the redirect says `status=error&reason=account_mismatch`. The
+        Calendar and Gmail connects answer the same while Drive is connected.
+        To back up to another account, disconnect Drive first
+        (`DELETE /v1/me/backup/drive`, which also forgets the last backup),
+        and Calendar and Gmail too if they are connected, then connect again.
       security: [{ bearerJWT: [] }]
       parameters:
         - in: query
@@ -9957,6 +9965,9 @@ paths:
         A web client passes `returnTo`, the page to land back on. It must be
         on the server's `cors.allowedOrigins`; the callback then redirects
         there with `status=ok` or `status=error&reason=…` appended.
+
+        `reason=account_mismatch`: Google Drive is connected with another
+        account (see `/v1/me/backup/drive/connect`).
       parameters:
         - in: query
           name: returnTo
@@ -10020,6 +10031,9 @@ paths:
         and extended. Google redirects to `/v1/calendar/oauth/callback`, which
         303s to `luminavault://oauth/google-gmail?status=ok` (iOS) or to
         `returnTo` with `status=ok|error&reason=…` (web).
+
+        `reason=account_mismatch`: Google Drive is connected with another
+        account (see `/v1/me/backup/drive/connect`).
 
         Gmail is a Google restricted scope: until the OAuth app passes
         Google's verification only test users on the consent screen can
@@ -14023,29 +14037,48 @@ components:
       required: [enabled, intervalDays, connected, needsReauth]
       properties:
         enabled: { type: boolean, description: The scheduled backup is on. }
-        intervalDays: { type: integer, description: '1, 7 or 30.' }
+        intervalDays: { $ref: '#/components/schemas/DriveBackupIntervalDays' }
         connected:
           type: boolean
           description: The Google grant is live and includes drive.file.
         needsReauth:
           type: boolean
-          description: Google rejected the refresh token; offer a reconnect.
+          description: |
+            Google rejected the refresh token. Offer a reconnect when this is
+            true or `lastStatus` is `needs_reauth`: either can be so without
+            the other.
         accountEmail: { type: string }
-        lastRunAt: { type: string, format: date-time }
+        lastRunAt:
+          type: string
+          format: date-time
+          description: The last run, whatever came of it.
         lastStatus:
           type: string
-          description: '`ok`, `needs_reauth`, `not_connected`, `quota`, `too_large` or `failed`.'
+          enum: [ok, needs_reauth, not_connected, quota, too_large, failed]
+          description: |
+            How the last run ended. It can be `needs_reauth` while
+            `needsReauth` is false: Drive answered 401 to a token Google had
+            not rejected. Offer a reconnect then too.
+        lastOkAt:
+          type: string
+          format: date-time
+          description: The last successful backup. A failed run keeps it.
         lastBytes:
           type: integer
           format: int64
-          description: Size of the last uploaded zip.
+          description: Size of the last successful backup, the one at `lastOkAt`.
+
+    DriveBackupIntervalDays:
+      type: integer
+      enum: [1, 7, 30]
+      description: Days between scheduled backups.
 
     DriveBackupSettingsRequest:
       type: object
       required: [enabled, intervalDays]
       properties:
         enabled: { type: boolean }
-        intervalDays: { type: integer, description: '1, 7 or 30.' }
+        intervalDays: { $ref: '#/components/schemas/DriveBackupIntervalDays' }
 
     DriveBackupRunResponse:
       type: object

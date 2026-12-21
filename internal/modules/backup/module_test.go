@@ -241,16 +241,16 @@ func testPutRoundTrip(t *testing.T, v env) {
 	require.Equal(t, http.StatusOK, r.code, r.String())
 	require.JSONEq(t, `{"enabled":true,"intervalDays":30,"connected":false,"needsReauth":false}`, r.String())
 	require.True(t, v.status(mine).Enabled)
-	require.Equal(t, 30, v.status(mine).IntervalDays)
+	require.EqualValues(t, 30, v.status(mine).IntervalDays)
 
 	require.False(t, v.status(theirs).Enabled)
 	require.Equal(t, http.StatusOK, v.put(theirs, `{"enabled":false,"intervalDays":1}`).code)
 	require.True(t, v.status(mine).Enabled, "another user's PUT")
-	require.Equal(t, 30, v.status(mine).IntervalDays)
+	require.EqualValues(t, 30, v.status(mine).IntervalDays)
 
 	require.Equal(t, http.StatusOK, v.put(mine, `{"enabled":false,"intervalDays":7}`).code)
 	require.False(t, v.status(mine).Enabled)
-	require.Equal(t, 7, v.status(mine).IntervalDays)
+	require.EqualValues(t, 7, v.status(mine).IntervalDays)
 }
 
 func testPutInvalid(t *testing.T, v env) {
@@ -274,16 +274,20 @@ func testStatusConnectedAndLastRun(t *testing.T, v env) {
 	u := v.user()
 	v.account(u, scopeDrive, "connected")
 	at := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
-	v.exec(`INSERT INTO drive_backup_settings (tenant_id, last_run_at, last_status, last_file_id, last_bytes)
-		VALUES ($1, $2, 'ok', 'file-1', 5000000000)`, u, at)
+	okAt := at.Add(-24 * time.Hour)
+	v.exec(`INSERT INTO drive_backup_settings (tenant_id, last_run_at, last_status, last_ok_at, last_file_id, last_bytes)
+		VALUES ($1, $2, 'failed', $3, 'file-1', 5000000000)`, u, at, okAt)
 
 	s := v.status(u)
 	require.True(t, s.Connected)
 	require.False(t, s.NeedsReauth)
 	require.Equal(t, "me@gmail.test", *s.AccountEmail)
 	require.True(t, at.Equal(s.LastRunAt.Time), s.LastRunAt)
-	require.Equal(t, "ok", *s.LastStatus)
+	require.EqualValues(t, "failed", *s.LastStatus)
+	require.NotNil(t, s.LastOkAt)
+	require.True(t, okAt.Equal(s.LastOkAt.Time), s.LastOkAt)
 	require.Equal(t, int64(5000000000), *s.LastBytes)
+	require.Contains(t, v.put(u, `{"enabled":true,"intervalDays":7}`).String(), `"lastOkAt":"2026-03-03T05:06:07Z"`)
 
 	v.exec(`UPDATE calendar_accounts SET status = 'needs_reauth' WHERE tenant_id = $1`, u)
 	s = v.status(u)
@@ -400,21 +404,28 @@ func testContract(t *testing.T, v env) {
 
 	u := v.user()
 	v.account(u, scopeDrive, "connected")
-	v.exec(`INSERT INTO drive_backup_settings (tenant_id, last_run_at, last_status, last_bytes) VALUES ($1, now(), 'ok', 10)`, u)
+	v.exec(`INSERT INTO drive_backup_settings (tenant_id, last_run_at, last_status, last_ok_at, last_bytes) VALUES ($1, now(), 'ok', now(), 10)`, u)
 	// Success bodies only: the spec's ErrorEnvelope says `error` is a string
 	// on every route, while the server sends an object. The tests above pin the
 	// error bodies.
-	for _, c := range []struct {
+	type call struct {
 		user                 uuid.UUID
 		method, target, body string
 		code                 int
-	}{
+	}
+	calls := []call{}
+	for _, status := range []string{"ok", "needs_reauth", "not_connected", "quota", "too_large", "failed"} {
+		w := v.user()
+		v.exec(`INSERT INTO drive_backup_settings (tenant_id, last_run_at, last_status) VALUES ($1, now(), $2)`, w, status)
+		calls = append(calls, call{w, http.MethodGet, path, "", 200})
+	}
+	for _, c := range append(calls, []call{
 		{u, http.MethodGet, path, "", 200},
 		{u, http.MethodPut, path, `{"enabled":true,"intervalDays":7}`, 200},
 		{u, http.MethodPost, path + "/connect", "", 200},
 		{u, http.MethodPost, path + "/run", "", 202},
 		{u, http.MethodDelete, path, "", 204},
-	} {
+	}...) {
 		r := v.do(c.user, c.method, c.target, c.body)
 		require.Equal(t, c.code, r.code, "%s %s %s", c.method, c.target, r.String())
 		req := httptest.NewRequest(c.method, c.target, nil)

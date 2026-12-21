@@ -5,6 +5,57 @@ package backup
 
 import "lumina/internal/wire"
 
+// Defines values for DriveBackupIntervalDays.
+const (
+	N1  DriveBackupIntervalDays = 1
+	N30 DriveBackupIntervalDays = 30
+	N7  DriveBackupIntervalDays = 7
+)
+
+// Valid indicates whether the value is a known member of the DriveBackupIntervalDays enum.
+func (e DriveBackupIntervalDays) Valid() bool {
+	switch e {
+	case N1:
+		return true
+	case N30:
+		return true
+	case N7:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DriveBackupStatusLastStatus.
+const (
+	Failed       DriveBackupStatusLastStatus = "failed"
+	NeedsReauth  DriveBackupStatusLastStatus = "needs_reauth"
+	NotConnected DriveBackupStatusLastStatus = "not_connected"
+	Ok           DriveBackupStatusLastStatus = "ok"
+	Quota        DriveBackupStatusLastStatus = "quota"
+	TooLarge     DriveBackupStatusLastStatus = "too_large"
+)
+
+// Valid indicates whether the value is a known member of the DriveBackupStatusLastStatus enum.
+func (e DriveBackupStatusLastStatus) Valid() bool {
+	switch e {
+	case Failed:
+		return true
+	case NeedsReauth:
+		return true
+	case NotConnected:
+		return true
+	case Ok:
+		return true
+	case Quota:
+		return true
+	case TooLarge:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HermesGatewayID.
 const (
 	Discord    HermesGatewayID = "discord"
@@ -110,6 +161,9 @@ type CalendarConnectStartResponse struct {
 	AuthorizeURL string `json:"authorizeURL"`
 }
 
+// DriveBackupIntervalDays Days between scheduled backups.
+type DriveBackupIntervalDays int
+
 // DriveBackupRunResponse defines model for DriveBackupRunResponse.
 type DriveBackupRunResponse struct {
 	Queued bool `json:"queued"`
@@ -119,8 +173,8 @@ type DriveBackupRunResponse struct {
 type DriveBackupSettingsRequest struct {
 	Enabled bool `json:"enabled"`
 
-	// IntervalDays 1, 7 or 30.
-	IntervalDays int `json:"intervalDays"`
+	// IntervalDays Days between scheduled backups.
+	IntervalDays DriveBackupIntervalDays `json:"intervalDays"`
 }
 
 // DriveBackupStatus defines model for DriveBackupStatus.
@@ -133,19 +187,33 @@ type DriveBackupStatus struct {
 	// Enabled The scheduled backup is on.
 	Enabled bool `json:"enabled"`
 
-	// IntervalDays 1, 7 or 30.
-	IntervalDays int `json:"intervalDays"`
+	// IntervalDays Days between scheduled backups.
+	IntervalDays DriveBackupIntervalDays `json:"intervalDays"`
 
-	// LastBytes Size of the last uploaded zip.
-	LastBytes *int64     `json:"lastBytes,omitempty"`
+	// LastBytes Size of the last successful backup, the one at `lastOkAt`.
+	LastBytes *int64 `json:"lastBytes,omitempty"`
+
+	// LastOkAt The last successful backup. A failed run keeps it.
+	LastOkAt *wire.Time `json:"lastOkAt,omitempty"`
+
+	// LastRunAt The last run, whatever came of it.
 	LastRunAt *wire.Time `json:"lastRunAt,omitempty"`
 
-	// LastStatus `ok`, `needs_reauth`, `not_connected`, `quota`, `too_large` or `failed`.
-	LastStatus *string `json:"lastStatus,omitempty"`
+	// LastStatus How the last run ended. It can be `needs_reauth` while
+	// `needsReauth` is false: Drive answered 401 to a token Google had
+	// not rejected. Offer a reconnect then too.
+	LastStatus *DriveBackupStatusLastStatus `json:"lastStatus,omitempty"`
 
-	// NeedsReauth Google rejected the refresh token; offer a reconnect.
+	// NeedsReauth Google rejected the refresh token. Offer a reconnect when this is
+	// true or `lastStatus` is `needs_reauth`: either can be so without
+	// the other.
 	NeedsReauth bool `json:"needsReauth"`
 }
+
+// DriveBackupStatusLastStatus How the last run ended. It can be `needs_reauth` while
+// `needsReauth` is false: Drive answered 401 to a token Google had
+// not rejected. Offer a reconnect then too.
+type DriveBackupStatusLastStatus string
 
 // ErrorEnvelope defines model for ErrorEnvelope.
 type ErrorEnvelope struct {

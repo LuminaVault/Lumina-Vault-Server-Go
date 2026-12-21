@@ -949,13 +949,13 @@ func TestWorkerUnderRiver(t *testing.T) {
 		v.start()
 		require.True(t, v.run(u))
 		v.waitState(u, "cancelled")
-		require.Equal(t, "needs_reauth", *v.status(u).LastStatus)
+		require.EqualValues(t, "needs_reauth", *v.status(u).LastStatus)
 
 		v.exec(`DELETE FROM calendar_accounts WHERE tenant_id = $1`, u)
 		v.account(u, scopeDrive, "connected")
 		require.True(t, v.run(u), "the cancelled job does not hold the hour")
 		v.waitState(u, "completed")
-		require.Equal(t, "ok", *v.status(u).LastStatus)
+		require.EqualValues(t, "ok", *v.status(u).LastStatus)
 	})
 
 	run("Google's token answer reaches neither the error nor the log", func(t *testing.T, v workerEnv) {

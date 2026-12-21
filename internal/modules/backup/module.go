@@ -102,7 +102,7 @@ func (m *Module) save(c *echo.Context) error {
 		return err
 	}
 	// Checked before the narrowing to int32, which would wrap a large value.
-	if !validInterval(req.IntervalDays) {
+	if !req.IntervalDays.Valid() {
 		return wire.NewError(http.StatusBadRequest, "intervalDays must be 1, 7 or 30")
 	}
 	row, err := m.q.UpsertSettings(c.Request().Context(), db.UpsertSettingsParams{
