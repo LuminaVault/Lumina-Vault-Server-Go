@@ -362,6 +362,21 @@ func (q *Queries) ExportMemories(ctx context.Context, arg ExportMemoriesParams) 
 	return items, nil
 }
 
+const hasExportableFiles = `-- name: HasExportableFiles :one
+SELECT EXISTS (
+    SELECT 1 FROM vault_files
+    WHERE tenant_id = $1 AND path <> 'SOUL.md' AND NOT starts_with(path, '_deleted_') AND path !~ '(^|/)[.]')
+`
+
+// Whether the table lists any file an export would take, by the rules of
+// enumerateRawFiles: nothing hidden, no soft-deleted file, not the root SOUL.md.
+func (q *Queries) HasExportableFiles(ctx context.Context, tenantID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasExportableFiles, tenantID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const lintFiles = `-- name: LintFiles :many
 SELECT path, size_bytes FROM vault_files
 WHERE tenant_id = $1

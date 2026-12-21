@@ -907,6 +907,104 @@ func TestVaultExport(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	// WriteExport feeds backups that replace older ones, so it fails where the
+	// route, like Swift, leaves out what it can't read.
+	strict := func(name string, fails bool, prepare func(t *testing.T, u uuid.UUID, raw string)) {
+		t.Run("WriteExport: "+name, func(t *testing.T) {
+			u := v.user("pro")
+			raw := v.module.paths.Raw(u)
+			prepare(t, u, raw)
+			err := v.module.WriteExport(context.Background(), io.Discard, u)
+			if fails {
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrExportTooLarge)
+			} else {
+				require.NoError(t, err)
+			}
+			r := exportOf(u, "")
+			require.Equal(t, http.StatusOK, r.code)
+			zipNames(t, r.body) // a whole archive
+		})
+	}
+	// deny takes every permission from path until the test ends.
+	deny := func(t *testing.T, path string) {
+		t.Helper()
+		if os.Geteuid() == 0 {
+			t.Skip("root reads everything")
+		}
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.NoError(t, os.Chmod(path, 0))
+		t.Cleanup(func() { require.NoError(t, os.Chmod(path, info.Mode())) })
+	}
+	strict("an unreadable directory", true, func(t *testing.T, u uuid.UUID, raw string) {
+		deny(t, filepath.Join(raw, filepath.Dir(v.upload(u, "a.md", "# a"))))
+	})
+	strict("an unreadable raw folder", true, func(t *testing.T, u uuid.UUID, raw string) {
+		v.upload(u, "a.md", "# a")
+		deny(t, raw)
+	})
+	strict("an unreadable SOUL.md", true, func(t *testing.T, _ uuid.UUID, raw string) {
+		require.NoError(t, os.MkdirAll(raw, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(raw, "SOUL.md"), []byte("# mine"), 0o600))
+		deny(t, filepath.Join(raw, "SOUL.md"))
+	})
+	strict("a missing raw folder with rows", true, func(t *testing.T, u uuid.UUID, raw string) {
+		v.upload(u, "a.md", "# a")
+		require.NoError(t, os.RemoveAll(raw))
+	})
+	strict("an empty raw folder with rows", true, func(t *testing.T, u uuid.UUID, raw string) {
+		v.upload(u, "a.md", "# a")
+		require.NoError(t, os.RemoveAll(raw))
+		require.NoError(t, os.Mkdir(raw, 0o755))
+	})
+	strict("a raw folder that can't be looked at, with rows", true, func(t *testing.T, u uuid.UUID, raw string) {
+		v.upload(u, "a.md", "# a")
+		deny(t, filepath.Dir(raw))
+	})
+	strict("a raw folder that can't be looked at, without rows", false, func(t *testing.T, _ uuid.UUID, raw string) {
+		require.NoError(t, os.MkdirAll(raw, 0o755))
+		deny(t, filepath.Dir(raw))
+	})
+	strict("raw is a link", true, func(t *testing.T, u uuid.UUID, raw string) {
+		v.upload(u, "a.md", "# a")
+		require.NoError(t, os.Rename(raw, raw+"-moved"))
+		require.NoError(t, os.Symlink(raw+"-moved", raw))
+	})
+	strict("no raw folder and no rows", false, func(*testing.T, uuid.UUID, string) {})
+	strict("an empty raw folder and no rows", false, func(t *testing.T, _ uuid.UUID, raw string) {
+		require.NoError(t, os.MkdirAll(raw, 0o755))
+	})
+	strict("rows only for files an export leaves out", false, func(t *testing.T, u uuid.UUID, _ string) {
+		for _, path := range []string{"SOUL.md", "_deleted_1_a.md", ".trash/a.md", "notes/.hidden.md"} {
+			_, err := v.pool.Exec(context.Background(), `INSERT INTO vault_files (id, tenant_id, path, content_type, size_bytes, sha256, created_at, updated_at)
+				VALUES ($1, $2, $3, 'text/markdown', 1, 'x', now(), now())`, uuid.New(), u, path)
+			require.NoError(t, err)
+		}
+	})
+	strict("one file of several missing", false, func(t *testing.T, u uuid.UUID, raw string) {
+		v.upload(u, "a.md", "# a")
+		require.NoError(t, os.Remove(filepath.Join(raw, v.upload(u, "b.md", "# b"))))
+	})
+	// Deleting a Space renames its folder and keeps its rows.
+	strict("only a deleted Space's folder left, with rows", false, func(t *testing.T, u uuid.UUID, raw string) {
+		id := v.space(u, "trips")
+		r := v.do(u, http.MethodPost, "/v1/vault/files?path=a.md&space_id="+id.String(), map[string]string{"Content-Type": "text/markdown"}, []byte("# a"))
+		require.Equal(t, http.StatusOK, r.code, string(r.body))
+		_, err := spaces.New(v.pool, v.module.paths, nil).Delete(context.Background(), u, u, id)
+		require.NoError(t, err)
+		entries, err := os.ReadDir(raw)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		require.True(t, strings.HasPrefix(entries[0].Name(), "_deleted_"), entries[0].Name())
+		require.Len(t, v.list(u, "").Files, 1, "the row stays")
+	})
+	strict("an unreadable folder of deleted files", false, func(t *testing.T, u uuid.UUID, raw string) {
+		v.upload(u, "a.md", "# a")
+		require.NoError(t, os.Mkdir(filepath.Join(raw, "_deleted_1_trips"), 0o755))
+		deny(t, filepath.Join(raw, "_deleted_1_trips"))
+	})
+
 	t.Run("a chat in a space names it", func(t *testing.T) {
 		u := v.user("pro")
 		sp := v.space(u, "trips")
@@ -1155,7 +1253,7 @@ func TestZipFormat(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(root, f), []byte("x"), 0o600))
 		}
 		require.NoError(t, os.Symlink(filepath.Join(root, "a.md"), filepath.Join(root, "link.md")))
-		files, err := enumerateRawFiles(root, nil)
+		files, err := enumerateRawFiles(root, nil, true)
 		require.NoError(t, err)
 		names := []string{}
 		for _, f := range files {

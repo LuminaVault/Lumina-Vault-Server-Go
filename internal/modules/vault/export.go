@@ -72,7 +72,7 @@ func (m *Module) export(c *echo.Context) error {
 	w.Header().Set("Content-Disposition", `attachment; filename="vault-`+ids.Upper(id)+`.zip"`)
 	w.WriteHeader(http.StatusOK)
 	stream := &zipStream{w: w}
-	if err := m.streamExport(ctx, stream, user, since); err != nil {
+	if err := m.streamExport(ctx, stream, user, since, false); err != nil {
 		slog.ErrorContext(ctx, "vault export aborted", "tenant", ids.Upper(id), "error", err)
 		panic(http.ErrAbortHandler)
 	}
@@ -84,27 +84,77 @@ func (m *Module) export(c *echo.Context) error {
 // than 4 GiB, or more than 65,535 entries.
 var ErrExportTooLarge = errors.New("vault export too large for zip32")
 
+// errVaultFilesMissing is a vault whose files are in the table and not on disk.
+var errVaultFilesMissing = errors.New("vault export: the vault's files are not on disk")
+
 // WriteExport writes the archive GET /v1/vault/export serves (no since filter) for
 // the personal vault of user tenant to w. A zip32 limit failure matches
 // ErrExportTooLarge. An unknown user is the wrapped lookup error.
+//
+// It is strict where the route, like Swift, leaves out what it can't read: a
+// backup replaces older ones, so a file that can't be read is an error here.
 func (m *Module) WriteExport(ctx context.Context, w io.Writer, tenant uuid.UUID) error {
 	user, err := m.q.User(ctx, tenant)
 	if err != nil {
 		return fmt.Errorf("vault export: load user: %w", err)
 	}
-	return m.streamExport(ctx, &zipStream{w: w}, user, nil)
+	return m.streamExport(ctx, &zipStream{w: w}, user, nil, true)
 }
 
-func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow, since *time.Time) error {
+// checkRaw reports whether there is a raw/ to walk, for a strict export. With
+// none, or an empty one, the table decides: no rows is a vault with no files,
+// and rows mean the files are elsewhere, as when the volume is not mounted.
+//
+// It asks only whether there is anything at all, because single rows and files
+// do differ: deleting a Space keeps its rows, for one. So it can't see every
+// loss. The lapse job moves an archived user's folder to cold storage and
+// nothing moves it back; once such a user has renewed and written one new file,
+// raw/ is not empty and the older files are missed.
+func (m *Module) checkRaw(ctx context.Context, tenant uuid.UUID, rawRoot string) (bool, error) {
+	info, err := os.Lstat(rawRoot)
+	if err == nil {
+		if !info.IsDir() { // the walk would not follow a link
+			return false, errors.New("vault export: raw is not a directory")
+		}
+		entries, err := os.ReadDir(rawRoot)
+		if err != nil {
+			return false, err
+		}
+		if len(entries) > 0 {
+			return true, nil
+		}
+	}
+	listed, err := m.q.HasExportableFiles(ctx, tenant)
+	if err != nil {
+		return false, err
+	}
+	if listed {
+		return false, errVaultFilesMissing
+	}
+	return false, nil
+}
+
+func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow, since *time.Time, strict bool) error {
 	exportedAt := m.now()
 	rawRoot := m.paths.Raw(user.ID)
+	var hasRaw bool
+	if strict {
+		// First, so that a vault that isn't there fails before anything is sent.
+		var err error
+		if hasRaw, err = m.checkRaw(ctx, user.ID, rawRoot); err != nil {
+			return err
+		}
+	}
 
 	if err := z.storedEntry("README.md", []byte(exportReadme(exportedAt)), exportedAt); err != nil {
 		return err
 	}
 	// Prefer the file on disk. Accounts older than SOULService have none, and get
 	// a manifest built here.
-	soulData, soulTime := m.soulForExport(rawRoot, user, exportedAt)
+	soulData, soulTime, err := m.soulForExport(rawRoot, user, exportedAt)
+	if err != nil && strict && hasRaw {
+		return err
+	}
 	if err := z.storedEntry(soul.FileName, soulData, soulTime); err != nil {
 		return err
 	}
@@ -117,8 +167,11 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 	if err := m.agentRoomsEntries(ctx, z, user.ID, since, exportedAt); err != nil {
 		return err
 	}
-	if vaultfiles.Exists(rawRoot) {
-		files, err := enumerateRawFiles(rawRoot, since)
+	if !strict {
+		hasRaw = vaultfiles.Exists(rawRoot)
+	}
+	if hasRaw {
+		files, err := enumerateRawFiles(rawRoot, since, strict)
 		if err != nil {
 			return err
 		}
@@ -131,19 +184,26 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 	return z.finish()
 }
 
-func (m *Module) soulForExport(rawRoot string, user db.UserRow, exportedAt time.Time) ([]byte, time.Time) {
+// soulForExport returns raw/SOUL.md, or a manifest built here when it can't be
+// read. The error says why, and is nil when there is no such file.
+func (m *Module) soulForExport(rawRoot string, user db.UserRow, exportedAt time.Time) ([]byte, time.Time, error) {
 	path := filepath.Join(rawRoot, soul.FileName)
-	if data, err := os.ReadFile(path); err == nil { //nolint:gosec // a fixed name under the tenant's raw directory
-		if info, err := os.Stat(path); err == nil {
-			return data, info.ModTime()
+	data, err := os.ReadFile(path) //nolint:gosec // a fixed name under the tenant's raw directory
+	if err == nil {
+		info, err := os.Stat(path)
+		if err != nil {
+			return data, exportedAt, err
 		}
-		return data, exportedAt
+		return data, info.ModTime(), nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
 	}
 	modTime := exportedAt
 	if user.UpdatedAt != nil {
 		modTime = *user.UpdatedAt
 	}
-	return []byte(buildSoulManifest(user, exportedAt)), modTime
+	return []byte(buildSoulManifest(user, exportedAt)), modTime, err
 }
 
 // buildSoulManifest is VaultExportService.buildSoulMarkdown.
@@ -349,10 +409,15 @@ type rawFile struct {
 // aren't entered. Only regular files count, so a symlink is never followed out of
 // the vault. Soft-deleted files and raw/SOUL.md stay out, the latter because it's
 // already at the root. Sorted by relative path.
-func enumerateRawFiles(rawRoot string, since *time.Time) ([]rawFile, error) {
+//
+// Not strict, it passes over what it can't read, as Swift does.
+func enumerateRawFiles(rawRoot string, since *time.Time, strict bool) ([]rawFile, error) {
 	var out []rawFile
 	err := filepath.WalkDir(rawRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if strict {
+				return err
+			}
 			// The enumerator has no error handler, so it carries on.
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
@@ -367,6 +432,9 @@ func enumerateRawFiles(rawRoot string, since *time.Time) ([]rawFile, error) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if strict && d.IsDir() && filepath.Dir(path) == rawRoot && strings.HasPrefix(d.Name(), "_deleted_") {
+			return filepath.SkipDir // a deleted Space: nothing in it is taken, so it needn't be readable
 		}
 		if !d.Type().IsRegular() {
 			return nil

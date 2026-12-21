@@ -3536,6 +3536,7 @@ paths:
         Turns the schedule off, then drops the `drive.file` scope. A Google
         grant that also serves Calendar or Gmail keeps them; one that only
         served Drive is revoked. Files already in Drive stay there.
+        The last run is forgotten, so the status shows none until the next.
       security: [{ bearerJWT: [] }]
       responses:
         '204': { description: Disconnected. }

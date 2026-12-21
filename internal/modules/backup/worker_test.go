@@ -281,6 +281,7 @@ func TestWorker(t *testing.T) {
 		{"a failed export is failed and uploads nothing", testExportFails},
 		{"an export that fails like an end of file is failed", testExportEOF},
 		{"the uploader never sees an end of file for a failed export", testExportErrorIsNoEOF},
+		{"an incomplete vault is failed and prunes nothing", testVaultFilesMissing},
 		{"a panicking export is failed", testExportPanics},
 		{"a failed upload ends the export", testUploadFailureEndsExport},
 		{"a disabled tenant's scheduled run does nothing, a manual one runs", testDisabled},
@@ -545,6 +546,27 @@ func testExportErrorIsNoEOF(t *testing.T, v workerEnv) {
 	}
 }
 
+// The vault's volume is not mounted: raw/ is gone, its rows are not.
+func testVaultFilesMissing(t *testing.T, v workerEnv) {
+	u := v.connected()
+	paths := vaultpaths.Paths{Root: t.TempDir()}
+	v.opts.Export = vault.New(v.pool, vault.Options{Paths: paths, HermesDataRoot: t.TempDir()})
+	require.NoError(t, os.MkdirAll(paths.Raw(u), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(paths.Raw(u), "a.md"), []byte("# a"), 0o600))
+	v.exec(`INSERT INTO vaults (id, personal_owner_user_id, name, created_at, updated_at) VALUES ($1, $1, 'v', now(), now())`, u)
+	v.exec(`INSERT INTO vault_files (id, tenant_id, path, content_type, size_bytes, sha256, created_at, updated_at)
+		VALUES ($1, $2, 'a.md', 'text/markdown', 3, 'x', now(), now())`, uuid.New(), u)
+	require.NoError(t, v.manual(u))
+	v.exec(`UPDATE drive_backup_settings SET keep = 1 WHERE tenant_id = $1`, u)
+	good, before := v.stub.stored(), v.row(u)
+
+	require.NoError(t, os.RemoveAll(paths.Raw(u)))
+	requireRetried(t, v.manual(u), "drive backup: export failed")
+	require.Equal(t, "failed", *v.row(u).LastStatus)
+	require.Equal(t, before.LastOkAt, v.row(u).LastOkAt)
+	require.Equal(t, good, v.stub.stored())
+}
+
 func testExportPanics(t *testing.T, v workerEnv) {
 	u := v.connected()
 	v.opts.Export = exportFunc(func(context.Context, io.Writer, uuid.UUID) error { panic("SECRET in a panic") })
@@ -618,18 +640,26 @@ func testDueAfterReconnect(t *testing.T, v workerEnv) {
 		require.NoError(t, err)
 		return slices.Contains(tenants, u)
 	}
-	u := v.connected()
-	require.Equal(t, http.StatusOK, v.put(u, `{"enabled":true,"intervalDays":30}`).code)
-	require.NoError(t, v.manual(u))
-	require.False(t, due(u))
+	for _, last := range []string{"ok", "quota", "too_large", "needs_reauth", "failed"} {
+		u := v.connected()
+		require.Equal(t, http.StatusOK, v.put(u, `{"enabled":true,"intervalDays":30}`).code)
+		require.NoError(t, v.manual(u))
+		if last != "ok" {
+			require.NoError(t, db.New(v.pool).RecordRun(context.Background(), db.RecordRunParams{TenantID: u, LastRunAt: time.Now(), LastStatus: last}))
+		}
+		require.False(t, due(u), last)
 
-	require.Equal(t, http.StatusNoContent, v.do(u, http.MethodDelete, path, "").code)
-	v.account(u, scopeDrive, "connected")
-	require.False(t, due(u), "the schedule is still off")
-	require.Equal(t, http.StatusOK, v.put(u, `{"enabled":true,"intervalDays":30}`).code)
-	require.True(t, due(u))
-	require.NoError(t, v.work(context.Background(), u, false), "the worker agrees")
-	require.False(t, due(u))
+		require.Equal(t, http.StatusNoContent, v.do(u, http.MethodDelete, path, "").code)
+		r := v.do(u, http.MethodGet, path, "")
+		require.JSONEq(t, `{"enabled":false,"intervalDays":30,"connected":false,"needsReauth":false}`, r.String(), "%s: nothing of the old account", last)
+		require.Nil(t, v.row(u).LastFileID)
+		v.account(u, scopeDrive, "connected")
+		require.False(t, due(u), "the schedule is still off")
+		require.Equal(t, http.StatusOK, v.put(u, `{"enabled":true,"intervalDays":30}`).code)
+		require.True(t, due(u), last)
+		require.NoError(t, v.work(context.Background(), u, false), "the worker agrees")
+		require.False(t, due(u))
+	}
 }
 
 func testUserGone(t *testing.T, v workerEnv) {

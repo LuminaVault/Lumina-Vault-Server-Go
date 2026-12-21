@@ -13,11 +13,15 @@ import (
 )
 
 const disable = `-- name: Disable :exec
-UPDATE drive_backup_settings SET enabled = false, folder_id = NULL, last_ok_at = NULL, updated_at = NOW() WHERE tenant_id = $1
+UPDATE drive_backup_settings
+SET enabled = false, folder_id = NULL, last_run_at = NULL, last_status = NULL, last_ok_at = NULL,
+    last_file_id = NULL, last_bytes = NULL, updated_at = NOW()
+WHERE tenant_id = $1
 `
 
-// Disable stops the schedule and forgets the folder and the last good run: the
-// next Google account connected may be a different one, with no copy in it.
+// Disable stops the schedule and forgets the folder and the last run: they
+// describe the Google account being disconnected, and the next one connected may
+// be another, with no copy in it.
 func (q *Queries) Disable(ctx context.Context, tenantID uuid.UUID) error {
 	_, err := q.db.Exec(ctx, disable, tenantID)
 	return err
@@ -27,7 +31,7 @@ const dueTenants = `-- name: DueTenants :many
 SELECT s.tenant_id FROM drive_backup_settings s
 WHERE s.enabled
   AND (s.last_ok_at IS NULL OR s.last_ok_at <= NOW() - make_interval(days => s.interval_days) + INTERVAL '1 hour')
-  AND (s.last_run_at IS NULL OR s.last_status = 'ok' OR s.last_run_at <= NOW() + INTERVAL '1 hour' - make_interval(days =>
+  AND (s.last_run_at IS NULL OR s.last_run_at <= NOW() + INTERVAL '1 hour' - make_interval(days =>
       CASE WHEN s.last_status IN ('failed', 'needs_reauth', 'not_connected') THEN LEAST(s.interval_days, 1) ELSE s.interval_days END))
   AND NOT EXISTS (
       SELECT 1 FROM river_job j
@@ -38,7 +42,7 @@ LIMIT $1
 `
 
 // DueTenants are the enabled users with no good run within their interval and
-// no recent failed one, never-run first. After a run that a day may have
+// no recent run of any kind, never-run first. After a run that a day may have
 // put right, recent is a day. After quota and too_large it is the interval: a
 // daily try would build the whole export for nothing. The hour of slack
 // (dueSlack in worker.go) is one sweep: without it a daily backup would slip an
