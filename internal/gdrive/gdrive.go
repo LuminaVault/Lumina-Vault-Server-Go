@@ -37,6 +37,16 @@ var (
 	ErrAuth     = errors.New("gdrive: unauthorized")
 )
 
+// quietError hides the text of its cause, which may quote server bytes or a
+// session URL, while keeping errors.Is and errors.As working.
+type quietError struct {
+	msg   string
+	cause error
+}
+
+func (e quietError) Error() string { return e.msg }
+func (e quietError) Unwrap() error { return e.cause }
+
 // Client talks to Drive. Token is called once per HTTP request.
 type Client struct {
 	Base, Upload string
@@ -98,7 +108,7 @@ func (c *Client) do(ctx context.Context, hc *http.Client, op, method, u string, 
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return nil, fmt.Errorf("gdrive %s: %w", op, err)
+		return nil, fmt.Errorf("gdrive %s: %w", op, quietError{"request failed", err})
 	}
 	return resp, nil
 }
@@ -162,7 +172,7 @@ func (c *Client) jsonCall(ctx context.Context, op, method, u string, body []byte
 		return nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("gdrive %s: decode response: %w", op, err)
+		return fmt.Errorf("gdrive %s: %w", op, quietError{"invalid response", err})
 	}
 	return nil
 }
@@ -322,7 +332,7 @@ func (c *Client) chunkResult(resp *http.Response, off, sent int64, final bool) (
 		Size string `json:"size"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
-		return "", 0, false, 0, fmt.Errorf("gdrive %s: decode response: %w", op, err)
+		return "", 0, false, 0, fmt.Errorf("gdrive %s: %w", op, quietError{"invalid response", err})
 	}
 	if f.ID == "" {
 		return "", 0, false, 0, fmt.Errorf("gdrive %s: response has no id", op)

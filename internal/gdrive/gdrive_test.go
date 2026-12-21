@@ -424,3 +424,25 @@ func TestDelete(t *testing.T) {
 		t.Fatalf("err=%v called=%v", err, called)
 	}
 }
+
+func TestUploadZipUnparseableRedirectDoesNotQuoteIt(t *testing.T) {
+	c := onChunkPut(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Location", "http://%zz/SECRETTEXT")
+		w.WriteHeader(308)
+	})
+	_, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", strings.NewReader("x"))
+	if err == nil || strings.Contains(err.Error(), "SECRETTEXT") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestListZipsBadTimeDoesNotQuoteIt(t *testing.T) {
+	c, _ := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"files":[{"id":"a","name":"lumina-1.zip","createdTime":"SECRETTEXT"}]}`)
+	}))
+	_, err := c.ListZips(context.Background(), "fold")
+	if err == nil || !strings.Contains(err.Error(), "list") || strings.Contains(err.Error(), "SECRETTEXT") {
+		t.Fatalf("err=%v", err)
+	}
+}
