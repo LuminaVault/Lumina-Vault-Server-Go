@@ -566,9 +566,6 @@ func startAchievementSink(ctx context.Context, pool *pgxpool.Pool, cfg config.Co
 	}
 }
 
-// calendarModules builds calendar and mail, which share the Google grant and
-// flip together. Without a usable LV_SECRET_MASTER_KEY there is no Google side:
-// Swift then registers only /v1/calendar/sync and the brief.
 // voiceConfig maps the env onto the transcribe.* reads.
 func voiceConfig(cfg config.Config) voice.Config {
 	return voice.Config{
@@ -690,6 +687,10 @@ func selfImprovementJob(m *selfimprovement.Module, cfg config.Config) (jobs.Job,
 	}).Job(), true
 }
 
+// calendarModules builds calendar and mail, which share the Google grant and
+// flip together, and the Drive backup, which shares it too. Without a usable
+// LV_SECRET_MASTER_KEY there is no Google side: Swift then registers only
+// /v1/calendar/sync and the brief.
 func calendarModules(pool *pgxpool.Pool, cfg config.Config, identify echo.MiddlewareFunc, limits *ratelimit.Store, embeddings embedding.Service, analytics *posthog.Client) []httpserver.Module {
 	var google *calendar.Google
 	if box, err := secretbox.New(cfg.LVSecretMasterKey); err == nil {
@@ -698,7 +699,7 @@ func calendarModules(pool *pgxpool.Pool, cfg config.Config, identify echo.Middle
 			RedirectURI: cfg.GoogleCalendarRedirectURI, WebReturnOrigins: cfg.CORSAllowedOrigins,
 		})
 	}
-	return []httpserver.Module{
+	modules := []httpserver.Module{
 		calendar.New(pool, identify, limits, calendar.Options{
 			Google:      google,
 			MaxDistance: float32(cfg.MeetingBriefMaxDistance),
@@ -707,4 +708,8 @@ func calendarModules(pool *pgxpool.Pool, cfg config.Config, identify echo.Middle
 		}),
 		mail.New(google, analytics),
 	}
+	if m := driveBackupModule(pool, cfg, google); m != nil {
+		modules = append(modules, m)
+	}
+	return modules
 }
