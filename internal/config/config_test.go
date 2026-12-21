@@ -85,6 +85,8 @@ func TestConfigEnvNamesComeFromSwiftKeys(t *testing.T) {
 		"GITHUB_SYNC_MAX_FILES":     true,
 		"GITHUB_API_BASE_URL":       true,
 		"GITHUB_GIT_BASE_URL":       true,
+		// Go-only: the Google Drive backup ships dark (internal/riverx).
+		"DRIVE_BACKUP_ENABLED": true,
 		// TranscribeProviderRegistry.loadConfig builds these with key = "openai".
 		"TRANSCRIBE_RATECARD_OPENAI_MTOK_PER_SECOND":              true,
 		"TRANSCRIBE_RATECARD_OPENAI_IMPUTED_USD_PER_AUDIO_MINUTE": true,
@@ -131,6 +133,15 @@ func TestLoadCSVAndDefaults(t *testing.T) {
 	require.True(t, cfg.FluentEnabled)
 	require.True(t, cfg.JobEnabled("achievements"))
 	require.False(t, cfg.JobEnabled("calendar-sync"))
+}
+
+func TestDriveBackupIsOffByDefault(t *testing.T) {
+	cfg, err := config.LoadFrom(map[string]string{})
+	require.NoError(t, err)
+	require.Equal(t, "false", cfg.DriveBackupEnabled)
+	cfg, err = config.LoadFrom(map[string]string{"DRIVE_BACKUP_ENABLED": "true"})
+	require.NoError(t, err)
+	require.Equal(t, "true", cfg.DriveBackupEnabled)
 }
 
 func TestLoadUsageAndSelfImprovementDefaults(t *testing.T) {
