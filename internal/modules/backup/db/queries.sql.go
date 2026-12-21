@@ -24,16 +24,28 @@ func (q *Queries) Disable(ctx context.Context, tenantID uuid.UUID) error {
 }
 
 const dueTenants = `-- name: DueTenants :many
-SELECT tenant_id FROM drive_backup_settings
-WHERE enabled
-  AND (last_run_at IS NULL OR last_run_at <= NOW() - make_interval(days => interval_days) + INTERVAL '1 hour')
-ORDER BY last_run_at ASC NULLS FIRST, tenant_id
+SELECT s.tenant_id FROM drive_backup_settings s
+WHERE s.enabled
+  AND (s.last_ok_at IS NULL OR s.last_ok_at <= NOW() - make_interval(days => s.interval_days) + INTERVAL '1 hour')
+  AND (s.last_run_at IS NULL OR s.last_run_at <= NOW() + INTERVAL '1 hour' - make_interval(days =>
+      CASE WHEN s.last_status IN ('failed', 'needs_reauth', 'not_connected') THEN LEAST(s.interval_days, 1) ELSE s.interval_days END))
+  AND NOT EXISTS (
+      SELECT 1 FROM river_job j
+      WHERE j.kind = 'drive_backup' AND j.args->>'tenant_id' = s.tenant_id::text
+        AND j.state IN ('available', 'pending', 'running', 'retryable', 'scheduled'))
+ORDER BY s.last_run_at ASC NULLS FIRST, s.tenant_id
 LIMIT $1
 `
 
-// DueTenants are the enabled users whose last run is at least their interval
-// old, never-run first. The hour of slack (dueSlack in worker.go) is one sweep:
-// without it a daily backup would slip an hour or more every day.
+// DueTenants are the enabled users with no good run within their interval and
+// no recent run of any kind, never-run first. After a run that a day may have
+// put right, recent is a day. After quota and too_large it is the interval: a
+// daily try would build the whole export for nothing. The hour of slack
+// (dueSlack in worker.go) is one sweep: without it a daily backup would slip an
+// hour or more every day.
+//
+// A user whose job is waiting or running is left out: River's unique key stops
+// a second one only within the same clock hour.
 func (q *Queries) DueTenants(ctx context.Context, maxRows int32) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, dueTenants, maxRows)
 	if err != nil {
@@ -55,7 +67,7 @@ func (q *Queries) DueTenants(ctx context.Context, maxRows int32) ([]uuid.UUID, e
 }
 
 const getSettings = `-- name: GetSettings :one
-SELECT tenant_id, enabled, interval_days, keep, folder_id, last_run_at, last_status, last_file_id, last_bytes, created_at, updated_at FROM drive_backup_settings WHERE tenant_id = $1
+SELECT tenant_id, enabled, interval_days, keep, folder_id, last_run_at, last_status, last_ok_at, last_file_id, last_bytes, created_at, updated_at FROM drive_backup_settings WHERE tenant_id = $1
 `
 
 func (q *Queries) GetSettings(ctx context.Context, tenantID uuid.UUID) (DriveBackupSetting, error) {
@@ -69,6 +81,7 @@ func (q *Queries) GetSettings(ctx context.Context, tenantID uuid.UUID) (DriveBac
 		&i.FolderID,
 		&i.LastRunAt,
 		&i.LastStatus,
+		&i.LastOkAt,
 		&i.LastFileID,
 		&i.LastBytes,
 		&i.CreatedAt,
@@ -78,11 +91,14 @@ func (q *Queries) GetSettings(ctx context.Context, tenantID uuid.UUID) (DriveBac
 }
 
 const recordRun = `-- name: RecordRun :exec
-INSERT INTO drive_backup_settings (tenant_id, last_run_at, last_status, last_file_id, last_bytes)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO drive_backup_settings (tenant_id, last_run_at, last_status, last_ok_at, last_file_id, last_bytes)
+VALUES ($1, $2::timestamptz, $3::text,
+    CASE WHEN $3::text = 'ok' THEN $2::timestamptz END,
+    $4, $5)
 ON CONFLICT (tenant_id) DO UPDATE
 SET last_run_at = EXCLUDED.last_run_at,
     last_status = EXCLUDED.last_status,
+    last_ok_at = COALESCE(EXCLUDED.last_ok_at, drive_backup_settings.last_ok_at),
     last_file_id = COALESCE(EXCLUDED.last_file_id, drive_backup_settings.last_file_id),
     last_bytes = COALESCE(EXCLUDED.last_bytes, drive_backup_settings.last_bytes),
     updated_at = NOW()
@@ -90,14 +106,14 @@ SET last_run_at = EXCLUDED.last_run_at,
 
 type RecordRunParams struct {
 	TenantID   uuid.UUID
-	LastRunAt  *time.Time
-	LastStatus *string
+	LastRunAt  time.Time
+	LastStatus string
 	LastFileID *string
 	LastBytes  *int64
 }
 
 // RecordRun is an upsert: a manual run needs no earlier settings row. A run
-// that uploaded nothing keeps the last upload's file and size.
+// that uploaded nothing keeps the last upload's time, file and size.
 func (q *Queries) RecordRun(ctx context.Context, arg RecordRunParams) error {
 	_, err := q.db.Exec(ctx, recordRun,
 		arg.TenantID,
@@ -130,7 +146,7 @@ INSERT INTO drive_backup_settings (tenant_id, enabled, interval_days)
 VALUES ($1, $2, $3)
 ON CONFLICT (tenant_id) DO UPDATE
 SET enabled = EXCLUDED.enabled, interval_days = EXCLUDED.interval_days, updated_at = NOW()
-RETURNING tenant_id, enabled, interval_days, keep, folder_id, last_run_at, last_status, last_file_id, last_bytes, created_at, updated_at
+RETURNING tenant_id, enabled, interval_days, keep, folder_id, last_run_at, last_status, last_ok_at, last_file_id, last_bytes, created_at, updated_at
 `
 
 type UpsertSettingsParams struct {
@@ -150,6 +166,7 @@ func (q *Queries) UpsertSettings(ctx context.Context, arg UpsertSettingsParams) 
 		&i.FolderID,
 		&i.LastRunAt,
 		&i.LastStatus,
+		&i.LastOkAt,
 		&i.LastFileID,
 		&i.LastBytes,
 		&i.CreatedAt,

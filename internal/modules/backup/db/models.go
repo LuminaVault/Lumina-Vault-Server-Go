@@ -18,6 +18,7 @@ type DriveBackupSetting struct {
 	FolderID     *string
 	LastRunAt    *time.Time
 	LastStatus   *string
+	LastOkAt     *time.Time
 	LastFileID   *string
 	LastBytes    *int64
 	CreatedAt    time.Time

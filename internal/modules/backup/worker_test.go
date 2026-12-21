@@ -543,10 +543,14 @@ func testNotDueAnyMore(t *testing.T, v workerEnv) {
 	require.Equal(t, before, v.row(u))
 	require.Len(t, v.stub.stored(), 1)
 
-	v.exec(`UPDATE drive_backup_settings SET last_run_at = now() - interval '23 hours 1 minute' WHERE tenant_id = $1`, u)
-	require.NoError(t, scheduled(), "as due as the sweep says")
-	v.exec(`UPDATE drive_backup_settings SET last_status = 'failed' WHERE tenant_id = $1`, u)
-	require.NoError(t, scheduled(), "a retry after a failure goes ahead")
+	v.stub.refuse("PUT /session", http.StatusInternalServerError, "")
+	require.Error(t, v.manual(u))
+	v.stub.set(func(s *stubGoogle) { s.intercept = nil })
+	requireCancelled(t, scheduled(), "drive backup: already backed up") // a failure since does not undo it
+	require.Equal(t, "failed", *v.row(u).LastStatus)
+
+	v.exec(`UPDATE drive_backup_settings SET last_ok_at = now() - interval '23 hours 1 minute' WHERE tenant_id = $1`, u)
+	require.NoError(t, scheduled(), "a retry goes ahead: the run just now failed, and the good one is old")
 	require.NoError(t, v.manual(u), "so does a run the user asked for")
 	require.Len(t, v.stub.stored(), 3)
 }
@@ -766,8 +770,9 @@ func TestWorkerUnderRiver(t *testing.T) {
 		require.Equal(t, "ok", *v.row(u).LastStatus)
 	})
 
-	run("the sweep enqueues only due tenants", func(t *testing.T, v workerEnv) {
+	run("a sweep at start enqueues only due tenants without a live job", func(t *testing.T, v workerEnv) {
 		v.exec(`DELETE FROM river_job`)
+		v.exec(`DELETE FROM drive_backup_settings`)
 		schedule := func(ago any, enabled bool) uuid.UUID {
 			u := v.connected()
 			v.exec(`INSERT INTO drive_backup_settings (tenant_id, enabled, interval_days, last_run_at, last_status)
@@ -777,30 +782,30 @@ func TestWorkerUnderRiver(t *testing.T) {
 		never, old := schedule(nil, true), schedule("8 days", true)
 		schedule("6 days", true)
 		schedule("8 days", false)
-		// Due, but the user's own run is still going when the sweep comes.
-		busy := schedule("9 days", true)
-		started, release := make(chan struct{}), make(chan struct{})
-		v.opts.Export = exportFunc(func(ctx context.Context, w io.Writer, tenant uuid.UUID) error {
-			if tenant == busy {
-				close(started)
-				<-release
-			}
-			return smallExport(ctx, w, tenant)
-		})
+		// Jobs from an earlier clock hour: one waiting to be tried again, one
+		// another process is running.
+		retrying, running := schedule("9 days", true), schedule("9 days", true)
+		v.exec(`INSERT INTO river_job (state, kind, args, max_attempts, attempt, attempted_at, scheduled_at, created_at)
+			VALUES ('retryable', 'drive_backup', jsonb_build_object('tenant_id', $1::text), 5, 1, now(), now() + interval '1 day', now() - interval '3 hours'),
+				('running', 'drive_backup', jsonb_build_object('tenant_id', $2::text), 5, 1, now(), now(), now() - interval '3 hours')`,
+			retrying.String(), running.String())
 
-		c := v.start()
-		require.True(t, v.run(busy))
-		<-started
-		_, err := c.Insert(context.Background(), backup.SweepArgs{}, nil)
-		require.NoError(t, err)
+		c := v.start() // nothing else asks for a sweep
 		v.waitState(never, "completed")
 		v.waitState(old, "completed")
-		sweeps := v.count(`SELECT count(*) FROM river_job WHERE kind = 'drive_backup_sweep' AND state = 'completed' AND attempt = 1`)
-		close(release)
-		v.waitState(busy, "completed")
-		require.Equal(t, 1, sweeps, "a job already there does not fail the sweep")
-		require.Equal(t, 3, v.count(`SELECT count(*) FROM river_job WHERE kind = 'drive_backup'`))
+		require.Equal(t, 1, v.jobs(retrying))
+		require.Equal(t, 1, v.jobs(running))
+		require.Equal(t, 4, v.count(`SELECT count(*) FROM river_job WHERE kind = 'drive_backup'`))
 		require.Equal(t, 2, v.count(`SELECT count(*) FROM river_job WHERE kind = 'drive_backup' AND NOT (args->>'manual')::boolean`))
-		require.Len(t, v.stub.stored(), 3)
+		require.Len(t, v.stub.stored(), 2)
+
+		// A tenant due again within the hour of a finished job meets the unique
+		// key instead, which must not fail the sweep.
+		v.exec(`UPDATE drive_backup_settings SET last_run_at = NULL, last_ok_at = NULL WHERE tenant_id = $1`, old)
+		res, err := c.Insert(context.Background(), backup.SweepArgs{}, nil)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return v.count(`SELECT count(*) FROM river_job WHERE id = $1 AND state = 'completed' AND attempt = 1`, res.Job.ID) == 1
+		}, waitFor, 50*time.Millisecond, "the sweep completes at once")
 	})
 }

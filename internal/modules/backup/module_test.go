@@ -204,6 +204,8 @@ func TestBackupRoutes(t *testing.T) {
 		{"a failed disconnect leaves the schedule off", testDeleteDisconnectFails},
 		{"responses match the spec", testContract},
 		{"due tenants and run records", testQueries},
+		{"a failed run is due again after a day", testDueAfterFailure},
+		{"a tenant with a live job is not due", testDueSkipsLiveJobs},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			v := v
@@ -465,8 +467,8 @@ func testQueries(t *testing.T, v env) {
 	// Both write for a user who never saved settings.
 	u := v.user()
 	at, ok, failed, file, size := time.Now(), "ok", "failed", "file-1", int64(42)
-	require.NoError(t, q.RecordRun(ctx, db.RecordRunParams{TenantID: u, LastRunAt: &at, LastStatus: &ok, LastFileID: &file, LastBytes: &size}))
-	require.NoError(t, q.RecordRun(ctx, db.RecordRunParams{TenantID: u, LastRunAt: &at, LastStatus: &failed}))
+	require.NoError(t, q.RecordRun(ctx, db.RecordRunParams{TenantID: u, LastRunAt: at, LastStatus: ok, LastFileID: &file, LastBytes: &size}))
+	require.NoError(t, q.RecordRun(ctx, db.RecordRunParams{TenantID: u, LastRunAt: at.Add(time.Hour), LastStatus: failed}))
 	folder := "folder-1"
 	require.NoError(t, q.SetFolder(ctx, db.SetFolderParams{TenantID: u, FolderID: &folder}))
 	got, err := q.GetSettings(ctx, u)
@@ -475,6 +477,8 @@ func testQueries(t *testing.T, v env) {
 	require.Equal(t, int32(7), got.IntervalDays)
 	require.Equal(t, int32(3), got.Keep)
 	require.Equal(t, "failed", *got.LastStatus)
+	require.WithinDuration(t, at.Add(time.Hour), *got.LastRunAt, time.Millisecond)
+	require.WithinDuration(t, at, *got.LastOkAt, time.Millisecond, "a failed run keeps the last good one's time")
 	require.Equal(t, "file-1", *got.LastFileID, "a failed run keeps the last upload")
 	require.Equal(t, int64(42), *got.LastBytes)
 	require.Equal(t, "folder-1", *got.FolderID)
@@ -483,6 +487,59 @@ func testQueries(t *testing.T, v env) {
 	got, err = q.GetSettings(ctx, week)
 	require.NoError(t, err)
 	require.True(t, got.Enabled, "an upsert keeps the schedule")
+}
+
+func testDueAfterFailure(t *testing.T, v env) {
+	q := db.New(v.pool)
+	for _, c := range []struct {
+		name, status string
+		interval     int
+		run, ok      any // how long ago
+		due          bool
+	}{
+		{"failed, a day ago", "failed", 7, "23 hours 1 minute", nil, true},
+		{"failed, less than a day ago", "failed", 7, "22 hours 59 minutes", nil, false},
+		{"failed, monthly", "failed", 30, "23 hours 1 minute", "31 days", true},
+		{"needs_reauth, a day ago", "needs_reauth", 7, "23 hours 1 minute", "8 days", true},
+		{"needs_reauth, less than a day ago", "needs_reauth", 7, "22 hours 59 minutes", "8 days", false},
+		{"not_connected, a day ago", "not_connected", 7, "23 hours 1 minute", nil, true},
+		{"quota, a day ago", "quota", 7, "6 days 22 hours 59 minutes", nil, false},
+		{"quota, a week ago", "quota", 7, "6 days 23 hours 1 minute", nil, true},
+		{"too_large, a day ago", "too_large", 7, "6 days 22 hours 59 minutes", nil, false},
+		{"too_large, a week ago", "too_large", 7, "6 days 23 hours 1 minute", nil, true},
+		{"ok, six days ago", "ok", 7, "6 days 22 hours 59 minutes", "6 days 22 hours 59 minutes", false},
+		// A manual run failed after a good one: that one still counts.
+		{"failed after a good run within the interval", "failed", 7, "2 days", "3 days", false},
+		{"failed after a good run an interval ago", "failed", 7, "2 days", "6 days 23 hours 1 minute", true},
+	} {
+		v.exec(`DELETE FROM drive_backup_settings`)
+		u := v.user()
+		v.exec(`INSERT INTO drive_backup_settings (tenant_id, enabled, interval_days, last_status, last_run_at, last_ok_at)
+			VALUES ($1, true, $2, $3, now() - $4::interval, now() - $5::interval)`, u, c.interval, c.status, c.run, c.ok)
+		due, err := q.DueTenants(context.Background(), 10)
+		require.NoError(t, err)
+		require.Equal(t, c.due, len(due) == 1, c.name)
+	}
+}
+
+// River's unique key covers one clock hour, so it can't stop a second job for
+// a tenant whose first is from an earlier one.
+func testDueSkipsLiveJobs(t *testing.T, v env) {
+	q := db.New(v.pool)
+	for state, want := range map[string]bool{
+		"available": false, "pending": false, "running": false, "retryable": false, "scheduled": false,
+		"completed": true, "cancelled": true, "discarded": true,
+	} {
+		v.exec(`DELETE FROM drive_backup_settings`)
+		u := v.user()
+		v.exec(`INSERT INTO drive_backup_settings (tenant_id, enabled) VALUES ($1, true)`, u)
+		v.exec(`INSERT INTO river_job (state, kind, args, max_attempts, created_at, finalized_at)
+			VALUES ($1::river_job_state, 'drive_backup', jsonb_build_object('tenant_id', $2::text), 5, now() - interval '3 hours',
+				CASE WHEN $3 THEN now() END)`, state, u.String(), want)
+		due, err := q.DueTenants(context.Background(), 10)
+		require.NoError(t, err)
+		require.Equal(t, want, len(due) == 1, state)
+	}
 }
 
 func TestWithoutGoogleNoRouteExists(t *testing.T) {

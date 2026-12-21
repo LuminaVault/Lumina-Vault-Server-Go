@@ -189,13 +189,13 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[DriveBackupArgs]) erro
 }
 
 // backedUp reports whether a good run has made a scheduled one unnecessary
-// since it was queued. Jobs that wait more than an hour are queued twice, by
-// two sweeps. Only a good run counts, or a retry after a failure would stop here.
+// since it was queued, by DueTenants' rule. It reads last_ok_at: last_run_at
+// moves with every failed run too.
 func (w *Worker) backedUp(row db.DriveBackupSetting) bool {
-	if row.LastRunAt == nil || row.LastStatus == nil || *row.LastStatus != statusOK {
+	if row.LastOkAt == nil {
 		return false
 	}
-	due := row.LastRunAt.Add(time.Duration(row.IntervalDays)*24*time.Hour - dueSlack)
+	due := row.LastOkAt.Add(time.Duration(row.IntervalDays)*24*time.Hour - dueSlack)
 	return w.now().Before(due)
 }
 
@@ -325,7 +325,7 @@ func fail(ctx context.Context, step string) error {
 func (w *Worker) record(ctx context.Context, tenant uuid.UUID, at time.Time, status string, fileID *string, size *int64) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
-	return w.q.RecordRun(ctx, db.RecordRunParams{TenantID: tenant, LastRunAt: &at, LastStatus: &status, LastFileID: fileID, LastBytes: size})
+	return w.q.RecordRun(ctx, db.RecordRunParams{TenantID: tenant, LastRunAt: at, LastStatus: status, LastFileID: fileID, LastBytes: size})
 }
 
 // userGone reports a foreign key violation: the only one the settings table
@@ -398,7 +398,8 @@ func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[SweepArgs]) error {
 	return nil
 }
 
-// Jobs returns the workers and the hourly sweep, for riverx.New.
+// Jobs returns the workers and the sweep, for riverx.New. The sweep runs every
+// hour and at start, or a server restarted more often than hourly never would.
 func Jobs(pool *pgxpool.Pool, opts WorkerOptions) (*river.Workers, []*river.PeriodicJob) {
 	workers := river.NewWorkers()
 	river.AddWorker(workers, NewWorker(pool, opts))
@@ -406,6 +407,6 @@ func Jobs(pool *pgxpool.Pool, opts WorkerOptions) (*river.Workers, []*river.Peri
 	return workers, []*river.PeriodicJob{river.NewPeriodicJob(
 		river.PeriodicInterval(time.Hour),
 		func() (river.JobArgs, *river.InsertOpts) { return SweepArgs{}, nil },
-		&river.PeriodicJobOpts{RunOnStart: false},
+		&river.PeriodicJobOpts{RunOnStart: true},
 	)}
 }

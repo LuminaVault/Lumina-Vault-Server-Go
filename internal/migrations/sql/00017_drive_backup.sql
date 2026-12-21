@@ -11,6 +11,8 @@ CREATE TABLE drive_backup_settings (
     folder_id TEXT,
     last_run_at TIMESTAMPTZ,
     last_status TEXT,
+    -- The last run that was ok: a failed one after it moves last_run_at only.
+    last_ok_at TIMESTAMPTZ,
     last_file_id TEXT,
     last_bytes BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
