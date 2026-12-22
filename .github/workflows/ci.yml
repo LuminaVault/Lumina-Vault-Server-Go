@@ -36,7 +36,9 @@ jobs:
             experimental: true
     env:
       DBTEST_IMAGE: pgvector/pgvector:pg${{ matrix.pg }}
-    timeout-minutes: 30
+    # The suite takes 24 to 29 minutes. A timeout marks the whole run cancelled,
+    # even on the leg that may fail, and then Release does not run.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
