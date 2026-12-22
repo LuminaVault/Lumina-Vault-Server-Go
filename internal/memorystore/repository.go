@@ -252,7 +252,7 @@ func (r *Repository) LexicalSearch(ctx context.Context, tenant uuid.UUID, query 
 // (embedding.EmbedForQuery returned nil).
 func (r *Repository) SearchDocuments(ctx context.Context, tenant uuid.UUID, query string, queryEmbedding []float32, limit int, opts SearchOptions) ([]SearchResult, error) {
 	if queryEmbedding == nil {
-		return r.LexicalSearch(ctx, tenant, query, limit, opts)
+		return r.searchWords(ctx, tenant, query, limit, opts)
 	}
 	return r.SemanticSearch(ctx, tenant, queryEmbedding, limit, opts)
 }
@@ -283,17 +283,6 @@ func collectSearchRows(rows pgx.Rows) ([]searchRow, error) {
 // search.
 func (r *Repository) finishSearch(ctx context.Context, rows []searchRow, limit int, opts SearchOptions) []SearchResult {
 	selected := balanced(rows, limit)
-	if !opts.SkipHitCount && len(selected) > 0 {
-		ids := make([]uuid.UUID, len(selected))
-		for i, row := range selected {
-			ids[i] = row.id
-		}
-		if r.hits != nil {
-			r.hits.Enqueue(ids)
-		} else {
-			_ = BumpQueryHits(ctx, r.pool, ids)
-		}
-	}
 	out := make([]SearchResult, len(selected))
 	for i, row := range selected {
 		out[i] = SearchResult{
@@ -308,7 +297,27 @@ func (r *Repository) finishSearch(ctx context.Context, rows []searchRow, limit i
 			LexicalScore: row.lexicalScore,
 		}
 	}
+	if !opts.SkipHitCount {
+		r.CountHits(ctx, out)
+	}
 	return out
+}
+
+// CountHits bumps the hit count of each result, for a caller that searched with
+// SkipHitCount until it knew which results it would use.
+func (r *Repository) CountHits(ctx context.Context, hits []SearchResult) {
+	if len(hits) == 0 {
+		return
+	}
+	ids := make([]uuid.UUID, len(hits))
+	for i, hit := range hits {
+		ids[i] = hit.ID
+	}
+	if r.hits != nil {
+		r.hits.Enqueue(ids)
+	} else {
+		_ = BumpQueryHits(ctx, r.pool, ids)
+	}
 }
 
 // balanced prefers direct memories while still admitting prior model answers. The
