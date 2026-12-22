@@ -79,6 +79,29 @@ func (q *Queries) EraseAgentRooms(ctx context.Context, tenantID uuid.UUID) error
 	return err
 }
 
+const eraseCommitments = `-- name: EraseCommitments :exec
+
+DELETE FROM commitments
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = $1::uuid)
+`
+
+// ErasedFirst (eraser.go): emptied while the user and the vault still exist.
+// Only the user's personal vault: a team vault outlives them.
+func (q *Queries) EraseCommitments(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseCommitments, userID)
+	return err
+}
+
+const eraseConversationMessages = `-- name: EraseConversationMessages :exec
+DELETE FROM conversation_messages
+WHERE conversation_id IN (SELECT c.id FROM conversations c WHERE c.tenant_id = $1::uuid)
+`
+
+func (q *Queries) EraseConversationMessages(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseConversationMessages, userID)
+	return err
+}
+
 const eraseDeviceCommandQueue = `-- name: EraseDeviceCommandQueue :exec
 DELETE FROM device_command_queue WHERE tenant_id = $1
 `
@@ -103,6 +126,46 @@ DELETE FROM idempotency_keys WHERE tenant_id = $1
 
 func (q *Queries) EraseIdempotencyKeys(ctx context.Context, tenantID uuid.UUID) error {
 	_, err := q.db.Exec(ctx, eraseIdempotencyKeys, tenantID)
+	return err
+}
+
+const eraseIngestionItems = `-- name: EraseIngestionItems :exec
+DELETE FROM ingestion_items
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = $1::uuid)
+`
+
+func (q *Queries) EraseIngestionItems(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseIngestionItems, userID)
+	return err
+}
+
+const eraseKanbanBoards = `-- name: EraseKanbanBoards :exec
+DELETE FROM kanban_boards
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = $1::uuid)
+`
+
+func (q *Queries) EraseKanbanBoards(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseKanbanBoards, userID)
+	return err
+}
+
+const eraseKanbanCards = `-- name: EraseKanbanCards :exec
+DELETE FROM kanban_cards
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = $1::uuid)
+`
+
+func (q *Queries) EraseKanbanCards(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseKanbanCards, userID)
+	return err
+}
+
+const eraseMemories = `-- name: EraseMemories :exec
+DELETE FROM memories
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = $1::uuid)
+`
+
+func (q *Queries) EraseMemories(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseMemories, userID)
 	return err
 }
 
@@ -140,6 +203,25 @@ func (q *Queries) EraseRetrievalTelemetryEvents(ctx context.Context, tenantID uu
 	return err
 }
 
+const eraseRouterExecutions = `-- name: EraseRouterExecutions :exec
+DELETE FROM router_executions WHERE tenant_id = $1::uuid
+`
+
+func (q *Queries) EraseRouterExecutions(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseRouterExecutions, userID)
+	return err
+}
+
+const eraseSpaces = `-- name: EraseSpaces :exec
+DELETE FROM spaces
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = $1::uuid)
+`
+
+func (q *Queries) EraseSpaces(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseSpaces, userID)
+	return err
+}
+
 const eraseSpendBuckets = `-- name: EraseSpendBuckets :exec
 DELETE FROM workflow_spend_buckets
 WHERE lower(scope_key) IN ($1::text, $2::text)
@@ -154,6 +236,37 @@ type EraseSpendBucketsParams struct {
 func (q *Queries) EraseSpendBuckets(ctx context.Context, arg EraseSpendBucketsParams) error {
 	_, err := q.db.Exec(ctx, eraseSpendBuckets, arg.TenantKey, arg.FreelaneKey)
 	return err
+}
+
+const eraseVaultFiles = `-- name: EraseVaultFiles :exec
+DELETE FROM vault_files
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = $1::uuid)
+`
+
+func (q *Queries) EraseVaultFiles(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseVaultFiles, userID)
+	return err
+}
+
+const eraseVaultTrash = `-- name: EraseVaultTrash :exec
+DELETE FROM vault_trash
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = $1::uuid)
+`
+
+func (q *Queries) EraseVaultTrash(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, eraseVaultTrash, userID)
+	return err
+}
+
+const hasVaultTrash = `-- name: HasVaultTrash :one
+SELECT (to_regclass('public.vault_trash') IS NOT NULL)::boolean AS present
+`
+
+func (q *Queries) HasVaultTrash(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, hasVaultTrash)
+	var present bool
+	err := row.Scan(&present)
+	return present, err
 }
 
 const hermesProfileID = `-- name: HermesProfileID :one

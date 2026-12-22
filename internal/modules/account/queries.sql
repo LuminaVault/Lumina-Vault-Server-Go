@@ -67,6 +67,51 @@ WHERE m.user_id = sqlc.arg(user_id)::uuid
 UPDATE vault_memberships SET created_by_user_id = user_id, updated_at = now()
 WHERE created_by_user_id = sqlc.arg(user_id)::uuid;
 
+-- ErasedFirst (eraser.go): emptied while the user and the vault still exist.
+-- Only the user's personal vault: a team vault outlives them.
+
+-- name: EraseCommitments :exec
+DELETE FROM commitments
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = sqlc.arg(user_id)::uuid);
+
+-- name: EraseIngestionItems :exec
+DELETE FROM ingestion_items
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = sqlc.arg(user_id)::uuid);
+
+-- name: EraseMemories :exec
+DELETE FROM memories
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = sqlc.arg(user_id)::uuid);
+
+-- name: EraseRouterExecutions :exec
+DELETE FROM router_executions WHERE tenant_id = sqlc.arg(user_id)::uuid;
+
+-- name: EraseConversationMessages :exec
+DELETE FROM conversation_messages
+WHERE conversation_id IN (SELECT c.id FROM conversations c WHERE c.tenant_id = sqlc.arg(user_id)::uuid);
+
+-- name: EraseKanbanCards :exec
+DELETE FROM kanban_cards
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = sqlc.arg(user_id)::uuid);
+
+-- name: EraseKanbanBoards :exec
+DELETE FROM kanban_boards
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = sqlc.arg(user_id)::uuid);
+
+-- name: HasVaultTrash :one
+SELECT (to_regclass('public.vault_trash') IS NOT NULL)::boolean AS present;
+
+-- name: EraseVaultTrash :exec
+DELETE FROM vault_trash
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = sqlc.arg(user_id)::uuid);
+
+-- name: EraseVaultFiles :exec
+DELETE FROM vault_files
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = sqlc.arg(user_id)::uuid);
+
+-- name: EraseSpaces :exec
+DELETE FROM spaces
+WHERE tenant_id IN (SELECT v.id FROM vaults v WHERE v.personal_owner_user_id = sqlc.arg(user_id)::uuid);
+
 -- name: DeleteUser :exec
 -- Every other per-tenant table cascades from here.
 DELETE FROM users WHERE id = $1;
