@@ -93,8 +93,15 @@ func TestDriveBackupOnMountsRoutesAndRunsJobs(t *testing.T) {
 	// SIGTERM ends ctx: the client takes no more jobs, and stop leaves the pool idle.
 	cancel()
 	stop()
+	require.Zero(t, pool.Stat().AcquiredConns())
 	res, err = inserter.Insert(context.Background(), backup.DriveBackupArgs{TenantID: uuid.New(), Manual: true}, nil)
 	require.NoError(t, err)
-	require.Never(t, func() bool { return state(res.Job.ID) != "available" }, 2*time.Second, 200*time.Millisecond)
-	require.Zero(t, pool.Stat().AcquiredConns())
+	// Not require.Never: it polls from a goroutine and can return while the last
+	// query still holds a connection.
+	poll := time.NewTicker(200 * time.Millisecond)
+	defer poll.Stop()
+	for range 10 {
+		require.Equal(t, "available", state(res.Job.ID))
+		<-poll.C
+	}
 }
