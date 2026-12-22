@@ -236,12 +236,13 @@ func allowedOrigins(origins []string) echo.MiddlewareFunc {
 // corsAllowHeaders is every request header the web client sends. A header
 // missing here fails the browser's preflight, and the request never leaves
 // the browser: Idempotency-Key broke web capture, X-LV-Client-Caps broke web
-// chat, and X-Vault-ID breaks every call once a vault is active.
+// chat, If-None-Match broke New note, web capture of files and the copy kept
+// after a conflict, and X-Vault-ID breaks every call once a vault is active.
 // Hummingbird treats every OPTIONS with an Origin as a preflight, while Echo
 // also wants Access-Control-Request-Method, so that header is filled in.
 var corsAllowHeaders = []string{
 	echo.HeaderContentType, echo.HeaderAuthorization,
-	"Idempotency-Key", "X-Vault-ID", "X-LV-Client-Caps", "If-Match",
+	"Idempotency-Key", "X-Vault-ID", "X-LV-Client-Caps", "If-Match", "If-None-Match",
 }
 
 func cors(origins []string) echo.MiddlewareFunc {
