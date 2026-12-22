@@ -284,7 +284,9 @@ sql:
               type: time.Time
               pointer: true
   - engine: postgresql
-    schema: internal/migrations/sql/schema-swift.sql
+    schema:
+      - internal/migrations/sql/schema-swift.sql
+      - internal/migrations/sql/00003_vault_trash.sql # go-only
     queries: internal/modules/account/queries.sql
     gen:
       go:
