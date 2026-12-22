@@ -65,7 +65,7 @@ func TestEveryPolicyNameIsUnique(t *testing.T) {
 	seen := map[string]bool{}
 	for _, p := range []ratelimit.Policy{
 		ratelimit.SettingsByUser, ratelimit.SoulByUser, ratelimit.AchievementsByUser, ratelimit.CaptureByUser, ratelimit.MeTodayByUser,
-		ratelimit.VaultUploadByUser, ratelimit.VaultExportByUser, ratelimit.QueryByUser,
+		ratelimit.VaultUploadByUser, ratelimit.VaultReadByUser, ratelimit.VaultExportByUser, ratelimit.QueryByUser,
 		ratelimit.VisionEmbedByUserPerMinute, ratelimit.VisionEmbedByUserDaily,
 		ratelimit.ChatByUser, ratelimit.ConversationByUser, ratelimit.SkillRunByUser, ratelimit.SkillOutputsByUser,
 		ratelimit.JobsByUser, ratelimit.WorkflowsByUser, ratelimit.MCPAnonymousByIP, ratelimit.MCPByUser,

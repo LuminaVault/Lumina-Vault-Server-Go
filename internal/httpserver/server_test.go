@@ -111,6 +111,13 @@ func TestCORSPreflightAllowsWebClientHeaders(t *testing.T) {
 	}
 }
 
+// A browser hides every response header but a few from another origin's page.
+func TestCORSExposesRetryAfter(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("Origin", "https://app.luminavault.fyi")
+	require.Equal(t, "Retry-After", do(t, newTestServer(), req).Header().Get("Access-Control-Expose-Headers"))
+}
+
 func TestOptionsWithOriginIsAlwaysAPreflight(t *testing.T) {
 	for _, path := range []string{"/v1/test/json", "/v1/does-not-exist"} {
 		req := httptest.NewRequest(http.MethodOptions, path, nil)

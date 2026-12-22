@@ -249,9 +249,12 @@ func cors(origins []string) echo.MiddlewareFunc {
 	conf := middleware.CORSConfig{AllowOrigins: []string{"*"}}
 	if len(origins) > 0 {
 		conf = middleware.CORSConfig{
-			AllowOrigins:     origins,
-			AllowHeaders:     corsAllowHeaders,
-			AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodPatch},
+			AllowOrigins: origins,
+			AllowHeaders: corsAllowHeaders,
+			AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodPatch},
+			// Without this a browser hides Retry-After from the web client, which
+			// then guesses how long to wait after a 429.
+			ExposeHeaders:    []string{echo.HeaderRetryAfter},
 			AllowCredentials: true,
 			MaxAge:           600,
 		}
