@@ -4,6 +4,7 @@ import (
 	"context"
 	"lumina/internal/modules/account"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
@@ -59,43 +60,75 @@ func (v env) seedUsedAccount(u uuid.UUID) {
 	}
 }
 
-// Postgres fires the triggers behind foreign keys in the order they were
-// created, so the same delete can pass on one database and fail on another
-// that has the same schema (production was such a one). remakeForeignKeys
-// makes every key that points at parent the newest, so it fires last.
-func (v env) remakeForeignKeys(parent string) {
+// Postgres fires the triggers behind the foreign keys to a table in the order
+// the keys were created, so the same delete can pass on one database and fail
+// on another that has the same schema. reverseForeignKeys turns that order
+// around for the keys to parent.
+func (v env) reverseForeignKeys(parent string) {
 	v.t.Helper()
-	_, err := v.pool.Exec(context.Background(), `DO $$
+	ctx := context.Background()
+	order := func() (names []string) {
+		rows, err := v.pool.Query(ctx, `SELECT c.conname::text FROM pg_constraint c JOIN pg_trigger t ON t.tgconstraint = c.oid
+			WHERE c.contype = 'f' AND c.confrelid = $1::text::regclass AND t.tgrelid = c.confrelid AND t.tgfoid::regproc::text LIKE '%_del"'
+			ORDER BY t.tgname`, parent)
+		require.NoError(v.t, err)
+		for rows.Next() {
+			var name string
+			require.NoError(v.t, rows.Scan(&name))
+			names = append(names, name)
+		}
+		require.NoError(v.t, rows.Err())
+		return names
+	}
+	before := order()
+	require.Greater(v.t, len(before), 1)
+	_, err := v.pool.Exec(ctx, `DO $$
 		DECLARE c record;
 		BEGIN
 			FOR c IN SELECT conrelid::regclass AS tbl, conname, pg_get_constraintdef(oid) AS def
-				FROM pg_constraint WHERE contype = 'f' AND confrelid = '`+parent+`'::regclass ORDER BY oid
+				FROM pg_constraint WHERE contype = 'f' AND confrelid = '`+parent+`'::regclass ORDER BY oid DESC
 			LOOP
 				EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', c.tbl, c.conname);
 				EXECUTE format('ALTER TABLE %s ADD CONSTRAINT %I %s', c.tbl, c.conname, c.def);
 			END LOOP;
 		END $$`)
 	require.NoError(v.t, err)
+	slices.Reverse(before)
+	require.Equal(v.t, before, order(), "the triggers on %s fire in the reverse order", parent)
 }
 
 // Anyone who had saved a note got a 500 from "Delete account".
 func TestDeleteUsedAccount(t *testing.T) {
-	for name, newest := range map[string][]string{
-		"as built":                          nil,
-		"keys to users newest":              {"users"},
-		"keys to vaults newest":             {"vaults"},
-		"keys to files and Spaces newest":   {"vault_files", "spaces"},
-		"keys to users, then vaults newest": {"users", "vaults"},
-		"keys to vaults, then users newest": {"vaults", "users"},
+	for name, reversed := range map[string][]string{
+		"as built":        nil,
+		"users reversed":  {"users"},
+		"vaults reversed": {"vaults"},
+		"all reversed":    {"users", "vaults", "spaces", "vault_files", "memories", "conversations", "router_executions"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := setup(t)
-			for _, parent := range newest {
-				v.remakeForeignKeys(parent)
+			for _, parent := range reversed {
+				v.reverseForeignKeys(parent)
 			}
 			gone, stays := v.newUser(), v.newUser()
 			v.seedUsedAccount(gone)
 			v.seedUsedAccount(stays)
+			// What the user wrote in a team vault stays, without their name.
+			ctx, team, teamVault := context.Background(), uuid.New(), uuid.New()
+			for _, q := range []struct {
+				sql  string
+				args []any
+			}{
+				{`INSERT INTO teams (id, name, owner_user_id, billing_sponsor_user_id, created_at, updated_at) VALUES ($1, 't', $2, $2, now(), now())`, []any{team, stays}},
+				{`INSERT INTO vaults (id, team_id, name, created_at, updated_at) VALUES ($1, $2, 'team', now(), now())`, []any{teamVault, team}},
+				{`INSERT INTO spaces (id, tenant_id, name, slug, created_by_user_id, updated_by_user_id) VALUES (gen_random_uuid(), $1, 'T', 't', $2, $2)`, []any{teamVault, gone}},
+				{`INSERT INTO vault_files (id, tenant_id, path, content_type, size_bytes, sha256, created_by_user_id, updated_by_user_id)
+					VALUES (gen_random_uuid(), $1, 't/a.md', 'text/markdown', 1, 'x', $2, $2)`, []any{teamVault, gone}},
+				{`INSERT INTO memories (id, tenant_id, content, created_by_user_id, updated_by_user_id) VALUES (gen_random_uuid(), $1, 'team', $2, $2)`, []any{teamVault, gone}},
+			} {
+				_, err := v.pool.Exec(ctx, q.sql, q.args...)
+				require.NoError(t, err, q.sql)
+			}
 
 			r := v.do(gone, `{"password":"`+password+`"}`)
 			require.Equal(t, http.StatusNoContent, r.code, r.body)
@@ -109,6 +142,9 @@ func TestDeleteUsedAccount(t *testing.T) {
 				require.NotZero(t, v.count(`SELECT COUNT(*)::int FROM `+table+` WHERE tenant_id = $1`, stays), "%s of another user", table)
 			}
 			require.Equal(t, 1, v.count(`SELECT COUNT(*)::int FROM conversation_messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.tenant_id = $1`, stays))
+			for _, table := range []string{"spaces", "vault_files", "memories"} {
+				require.Equal(t, 1, v.count(`SELECT COUNT(*)::int FROM `+table+` WHERE tenant_id = $1 AND created_by_user_id IS NULL AND updated_by_user_id IS NULL`, teamVault), "%s of the team", table)
+			}
 		})
 	}
 }
