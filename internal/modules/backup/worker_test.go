@@ -345,8 +345,12 @@ func TestWorker(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			v := workerSetup(t, pool)
 			c.f(t, v)
-			require.Zero(t, pool.Stat().AcquiredConns(), "every connection is back in the pool")
-			require.Zero(t, v.count(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'`), "no lock outlives its run")
+			// A discarded connection leaves the pool, and its session leaves
+			// Postgres, a moment after the run returns. One that is kept fails.
+			require.Eventually(t, func() bool { return pool.Stat().AcquiredConns() == 0 },
+				10*time.Second, 5*time.Millisecond, "every connection is back in the pool")
+			require.Eventually(t, func() bool { return v.count(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'`) == 0 },
+				10*time.Second, 20*time.Millisecond, "no lock outlives its run")
 		})
 	}
 }
