@@ -71,6 +71,9 @@ func Open(rawRoot string) (*Repo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vaultgit: open: %w", err)
 	}
+	if repo, err = withRefStore(repo, rawRoot); err != nil {
+		return nil, fmt.Errorf("vaultgit: open: %w", err)
+	}
 	return &Repo{root: rawRoot, repo: repo}, nil
 }
 
@@ -91,6 +94,9 @@ func Init(rawRoot string, maxFileSize int64) (r *Repo, created bool, err error) 
 		InitOptions: git.InitOptions{DefaultBranch: plumbing.NewBranchReferenceName("main")},
 	})
 	if err != nil {
+		return nil, false, fmt.Errorf("vaultgit: init: %w", err)
+	}
+	if repo, err = withRefStore(repo, rawRoot); err != nil {
 		return nil, false, fmt.Errorf("vaultgit: init: %w", err)
 	}
 	r = &Repo{root: rawRoot, repo: repo}
@@ -646,14 +652,12 @@ func (r *Repo) Blob(sha, path string) ([]byte, error) {
 // headRefWait bounds how long headRef waits for a ref being written.
 const headRefWait = 250 * time.Millisecond
 
-// headRef resolves HEAD. go-git moves a branch by truncating its ref file and
-// then writing the new hash, and it reads an empty ref file as a reference
-// that does not exist. A reader without the tenant's lock (history, the
-// GitHub sync's peeks and status) that lands between the two steps would take
-// a repository with a commit in progress for one with no commits at all. A
-// branch that has a ref file has commits, so while the file is there a
-// missing reference is read again, for at most headRefWait: a file a crash
-// left empty still reads as no commits, as before.
+// headRef resolves HEAD. A branch that has a ref file has commits, but go-git
+// reads an empty ref file as a reference that does not exist. refStore never
+// leaves one empty; a server from before it, still running during a deploy,
+// does for a moment between emptying the file and writing it. So while the
+// file is there a missing reference is read again, for at most headRefWait: a
+// file a crash left empty still reads as no commits.
 func (r *Repo) headRef() (*plumbing.Reference, error) {
 	deadline := time.Now().Add(headRefWait)
 	for wait := 500 * time.Microsecond; ; wait = min(2*wait, 20*time.Millisecond) {
