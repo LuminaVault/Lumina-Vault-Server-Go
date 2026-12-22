@@ -252,7 +252,7 @@ func (r *Repository) LexicalSearch(ctx context.Context, tenant uuid.UUID, query 
 // (embedding.EmbedForQuery returned nil).
 func (r *Repository) SearchDocuments(ctx context.Context, tenant uuid.UUID, query string, queryEmbedding []float32, limit int, opts SearchOptions) ([]SearchResult, error) {
 	if queryEmbedding == nil {
-		return r.LexicalSearch(ctx, tenant, query, limit, opts)
+		return r.searchWords(ctx, tenant, query, limit, opts)
 	}
 	return r.SemanticSearch(ctx, tenant, queryEmbedding, limit, opts)
 }

@@ -203,6 +203,74 @@ func (r *ChunkRepository) hybridSearch(ctx context.Context, tenant uuid.UUID, qu
 	if err != nil {
 		return nil, fmt.Errorf("chunkindex: hybrid search: %w", err)
 	}
+	return collectHits(rows)
+}
+
+// anyWordSQL scores a chunk by the words it shares with the question, a rare word
+// counting more than a common one. See memorystore.AnyWordSearch.
+const anyWordSQL = `
+		WITH ` + memorystore.AnyWordTermsCTE + `,
+		matches AS (
+			SELECT c.chunk_id, m.origin_kind, count(*) OVER (PARTITION BY t.query::text) AS holders
+			FROM terms t
+			JOIN memory_chunks c ON c.content_tsv @@ t.query
+			JOIN memories m ON m.id = c.memory_id
+			WHERE c.tenant_id = $2
+			  AND m.tenant_id = $2
+			  AND ($3::uuid IS NULL OR c.space_id = $3)
+			  AND m.review_state <> 'rejected'
+		),
+		total AS (
+			SELECT count(*)::float8 AS chunks FROM memory_chunks WHERE tenant_id = $2
+		),
+		scored AS (
+			SELECT chunk_id, origin_kind IN ('chat', 'query') AS is_output, sum(ln(1 + total.chunks / holders)) AS score
+			FROM matches CROSS JOIN total
+			GROUP BY chunk_id, origin_kind
+		),
+		ranked AS (
+			SELECT chunk_id, score, COALESCE(max(score) FILTER (WHERE NOT is_output) OVER (), max(score) OVER ()) AS best
+			FROM scored
+		)
+		SELECT c.chunk_id,
+		       c.document_id,
+		       c.memory_id,
+		       c.tenant_id,
+		       c.source_path,
+		       c.heading_path::text,
+		       c.start_line,
+		       c.end_line,
+		       c.text,
+		       c.created_at,
+		       m.origin_kind,
+		       m.origin_provider,
+		       m.origin_model,
+		       NULL::float8 AS distance,
+		       s.score AS lexical_score,
+		       ts_headline('english', c.text, (SELECT string_agg(query::text, ' | ')::tsquery FROM terms),
+		                   'MaxFragments=2, MinWords=8, MaxWords=32, StartSel=[, StopSel=]')
+		FROM ranked s
+		JOIN memory_chunks c ON c.chunk_id = s.chunk_id
+		JOIN memories m ON m.id = c.memory_id
+		WHERE c.tenant_id = $2
+		  AND s.score >= s.best * $5::float8
+		ORDER BY m.origin_kind IN ('chat', 'query'), s.score DESC, c.created_at DESC
+		LIMIT $4`
+
+// AnyWordSearch finds the chunks that hold any word of query, for a question whose
+// words are not all in one note. Read-only, like HybridSearch.
+func (r *ChunkRepository) AnyWordSearch(ctx context.Context, tenant uuid.UUID, query string, limit int, spaceID *uuid.UUID) ([]memorystore.SearchResult, error) {
+	return telemetry.Observe(ctx, telemetry.Global.Route("memory"), "memory.anyWordSearch",
+		func(ctx context.Context) ([]memorystore.SearchResult, error) {
+			rows, err := r.pool.Query(ctx, anyWordSQL, query, tenant, spaceID, max(1, limit), memorystore.AnyWordMinShare)
+			if err != nil {
+				return nil, fmt.Errorf("chunkindex: any-word search: %w", err)
+			}
+			return collectHits(rows)
+		})
+}
+
+func collectHits(rows pgx.Rows) ([]memorystore.SearchResult, error) {
 	defer rows.Close()
 
 	out := []memorystore.SearchResult{}
@@ -218,7 +286,7 @@ func (r *ChunkRepository) hybridSearch(ctx context.Context, tenant uuid.UUID, qu
 		if err := rows.Scan(&citation.ChunkID, &citation.DocumentID, &hit.ID, &hit.TenantID, &citation.Path, &headings,
 			&citation.StartLine, &citation.EndLine, &hit.Content, &hit.CreatedAt, &originKind, &hit.Provider, &hit.Model,
 			&distance, &lexical, &hit.Snippet); err != nil {
-			return nil, fmt.Errorf("chunkindex: hybrid search: %w", err)
+			return nil, fmt.Errorf("chunkindex: read hits: %w", err)
 		}
 		// Absent when only the lexical arm matched. 1.0 is "maximally far" on the
 		// cosine scale: this hit was earned lexically, not semantically.
@@ -236,7 +304,7 @@ func (r *ChunkRepository) hybridSearch(ctx context.Context, tenant uuid.UUID, qu
 		out = append(out, hit)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("chunkindex: hybrid search: %w", err)
+		return nil, fmt.Errorf("chunkindex: read hits: %w", err)
 	}
 	return out, nil
 }

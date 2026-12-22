@@ -3,6 +3,7 @@ package chunkindex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"lumina/internal/dbtest"
 	"lumina/internal/embedding"
 	"lumina/internal/memorystore"
@@ -43,6 +44,7 @@ func TestAgainstPostgres(t *testing.T) {
 		"RejectedMemoriesLeaveTheChunkArm":  testRejectedExcluded,
 		"SpaceScopesTheChunkArm":            testSpaceScope,
 		"HybridSearchMergesArmsAndDedupes":  testHybridIntegration,
+		"NaturalQuestionCitesTheNote":       testNaturalQuestion,
 		"BrokenChunkArmDegradesToDocuments": testBrokenChunkArm,
 		"ReplaceChunksCountMismatch":        testCountMismatch,
 		"IndexerWritesTheLinkGraph":         testIndexerLinks,
@@ -115,6 +117,35 @@ func search(t *testing.T, pool *pgxpool.Pool, tenant uuid.UUID, query string) []
 	hits, err := NewChunkRepository(pool).HybridSearch(context.Background(), tenant, query, embedText(t, query, tenant), 5, nil)
 	require.NoError(t, err)
 	return hits
+}
+
+// Without a vector, a question whose words are not all in the note still cites the
+// section that answers it.
+func testNaturalQuestion(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	id := seed(t, pool, tenant, "projects/hermes.md", searchDocument)
+	for i := range 5 {
+		seed(t, pool, tenant, fmt.Sprintf("other-%d.md", i), fmt.Sprintf("# Other %d\n\nPeople say this note is about lunch.", i))
+	}
+	seed(t, pool, newTenant(t, pool), "theirs.md", searchDocument)
+	h := NewHybrid(memorystore.New(pool, nil), NewChunkRepository(pool))
+
+	hits, err := h.Search(ctx, tenant, "What does my note say about zarquonfallback, please?", nil, 5, memorystore.SearchOptions{})
+	require.NoError(t, err)
+	require.NotEmpty(t, hits)
+	assert.Equal(t, id, hits[0].ID)
+	require.NotNil(t, hits[0].Citation)
+	assert.Equal(t, []string{"Hermes routing", "Fallbacks"}, hits[0].Citation.HeadingPath)
+	assert.Contains(t, *hits[0].Snippet, "[zarquonfallback]")
+	for _, hit := range hits {
+		assert.Equal(t, tenant, hit.TenantID)
+	}
+
+	exact, err := h.Search(ctx, tenant, "zarquonfallback codeword", nil, 5, memorystore.SearchOptions{})
+	require.NoError(t, err)
+	require.Len(t, exact, 1)
+	assert.Equal(t, id, exact[0].ID)
 }
 
 func testCitationPointsAtSource(t *testing.T, pool *pgxpool.Pool) {

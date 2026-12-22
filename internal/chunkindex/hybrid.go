@@ -23,21 +23,52 @@ func NewHybrid(memories *memorystore.Repository, chunks *ChunkRepository) *Hybri
 }
 
 // Search runs both arms at once and merges them. query is the raw user text. A nil
-// queryEmbedding (embedding.EmbedForQuery could not embed it) makes both arms search
-// lexically, so an outage costs ranking quality instead of failing the request. Only
-// the document arm counts hits. A chunk arm failure degrades to empty and is logged; a
-// document arm failure is returned.
+// queryEmbedding (embeddings are off, or embedding.EmbedForQuery could not embed it)
+// makes both arms search by words, so an outage costs ranking quality instead of
+// failing the request. Only the document arm counts hits. A chunk arm failure degrades
+// to empty and is logged; a document arm failure is returned.
 func (h *Hybrid) Search(ctx context.Context, tenant uuid.UUID, query string, queryEmbedding []float32, limit int, opts memorystore.SearchOptions) ([]memorystore.SearchResult, error) {
+	chunkArm := func() ([]memorystore.SearchResult, error) {
+		return h.chunks.HybridSearch(ctx, tenant, query, queryEmbedding, limit, opts.SpaceID)
+	}
+	if queryEmbedding != nil {
+		return mergeArms(ctx, tenant, limit, chunkArm, func() ([]memorystore.SearchResult, error) {
+			return h.memories.SemanticSearch(ctx, tenant, queryEmbedding, limit, opts)
+		})
+	}
+
+	exact, err := mergeArms(ctx, tenant, limit, chunkArm, func() ([]memorystore.SearchResult, error) {
+		return h.memories.LexicalSearch(ctx, tenant, query, limit, opts)
+	})
+	if err != nil || memorystore.HasOwnHit(exact) || !memorystore.AllowsAnyWord(query) {
+		return exact, err
+	}
+	// No note of the user's has every word. A question seldom does ("what does my
+	// note say about ..."), so look for any of them, and keep the exact hits last:
+	// they are earlier answers.
+	loose, err := mergeArms(ctx, tenant, limit, func() ([]memorystore.SearchResult, error) {
+		return h.chunks.AnyWordSearch(ctx, tenant, query, limit, opts.SpaceID)
+	}, func() ([]memorystore.SearchResult, error) {
+		return h.memories.AnyWordSearch(ctx, tenant, query, limit, opts)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return MergeHits(loose, exact, limit), nil
+}
+
+// mergeArms runs the chunk arm beside the document arm and merges what they find.
+func mergeArms(ctx context.Context, tenant uuid.UUID, limit int, chunkArm, documentArm func() ([]memorystore.SearchResult, error)) ([]memorystore.SearchResult, error) {
 	chunkHits := make(chan []memorystore.SearchResult, 1)
 	go func() {
-		hits, err := h.chunks.HybridSearch(ctx, tenant, query, queryEmbedding, limit, opts.SpaceID)
+		hits, err := chunkArm()
 		if err != nil {
 			slog.ErrorContext(ctx, fmt.Sprintf("memory.search.chunkArmFailed tenant=%s: %v", tenant, err))
 			hits = nil
 		}
 		chunkHits <- hits
 	}()
-	documents, err := h.memories.SearchDocuments(ctx, tenant, query, queryEmbedding, limit, opts)
+	documents, err := documentArm()
 	chunks := <-chunkHits
 	if err != nil {
 		return nil, err

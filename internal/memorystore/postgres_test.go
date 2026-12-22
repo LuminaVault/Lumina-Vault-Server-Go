@@ -2,6 +2,7 @@ package memorystore
 
 import (
 	"context"
+	"fmt"
 	"lumina/internal/dbtest"
 	"lumina/internal/embedding"
 	"lumina/internal/migrations"
@@ -32,6 +33,9 @@ func TestAgainstPostgres(t *testing.T) {
 		"SemanticSearchFilters":            testSemanticFilters,
 		"LexicalSearch":                    testLexical,
 		"SearchDocumentsPicksThePath":      testSearchDocuments,
+		"NaturalQuestionsFindNotes":        testNaturalQuestions,
+		"NaturalQuestionInASmallVault":     testNaturalQuestionSmallVault,
+		"AnyWordSearchRanksAndFilters":     testAnyWordSearch,
 		"ListPaginatedDefaults":            testListDefaults,
 		"ListPaginatedFilters":             testListFilters,
 		"ListHealthFilters":                testListHealth,
@@ -290,6 +294,90 @@ func testSearchDocuments(t *testing.T, pool *pgxpool.Pool) {
 	require.Len(t, byWords, 1)
 	assert.Equal(t, m.ID, byWords[0].ID)
 	assert.NotNil(t, byWords[0].LexicalScore)
+}
+
+// With embeddings off, a question has words the note does not: "say", "remind".
+func testNaturalQuestions(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	r := New(pool, nil)
+	note := create(t, r, CreateParams{Tenant: tenant, Content: "The zebralamp is kept in the blue cupboard on the second floor."})
+	for i := range 20 {
+		create(t, r, CreateParams{Tenant: tenant, Content: fmt.Sprintf("Meeting note %d: they say the room is booked.", i)})
+	}
+	// An earlier answer that repeats the question must not hide the note.
+	contribution := ModelContribution(OperationCreate, SourceChat, strPtr("p"), strPtr("m"), nil)
+	create(t, r, CreateParams{Tenant: tenant, Content: "I cannot say what your zebralamp note is about.", Contribution: &contribution})
+
+	for _, query := range []string{
+		"What does my zebralamp note say?",
+		"Can you remind me which room I put the zebralamp in?",
+		"zebra-lamp or zebralamp, where's it?",
+	} {
+		hits, err := r.SearchDocuments(ctx, tenant, query, nil, 5, SearchOptions{SkipHitCount: true})
+		require.NoError(t, err, query)
+		require.NotEmpty(t, hits, query)
+		assert.Equal(t, note.ID, hits[0].ID, query)
+		assert.Positive(t, *hits[0].LexicalScore, query)
+	}
+}
+
+// A new user has a few notes, where "say" is as rare as the name asked for. The note
+// must still be among the hits.
+func testNaturalQuestionSmallVault(t *testing.T, pool *pgxpool.Pool) {
+	tenant := newTenant(t, pool)
+	r := New(pool, nil)
+	note := create(t, r, CreateParams{Tenant: tenant, Content: "The zebralamp is kept in the blue cupboard."})
+	create(t, r, CreateParams{Tenant: tenant, Content: "Remind Ana: they say the note is late."})
+	create(t, r, CreateParams{Tenant: tenant, Content: "Lunch at noon."})
+
+	hits, err := r.SearchDocuments(context.Background(), tenant, "Remind me what my note says about the zebralamp?", nil, 5, SearchOptions{SkipHitCount: true})
+	require.NoError(t, err)
+	ids := []uuid.UUID{}
+	for _, h := range hits {
+		ids = append(ids, h.ID)
+	}
+	assert.Contains(t, ids, note.ID)
+	assert.Len(t, ids, 2, "a note that shares no word stays out")
+}
+
+func testAnyWordSearch(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	r := New(pool, nil)
+	space := uuid.New()
+	_, err := pool.Exec(ctx, `INSERT INTO spaces (id, tenant_id, name, slug, created_at, updated_at) VALUES ($1, $2, 's', $3, NOW(), NOW())`, space, tenant, space.String())
+	require.NoError(t, err)
+	both := create(t, r, CreateParams{Tenant: tenant, Content: "walrus and teapot"})
+	one := create(t, r, CreateParams{Tenant: tenant, Content: "teapot alone", SpaceID: &space})
+	create(t, r, CreateParams{Tenant: tenant, Content: "rejected walrus teapot", ReviewState: ReviewRejected})
+	create(t, r, CreateParams{Tenant: newTenant(t, pool), Content: "someone else's walrus teapot"})
+	ids := func(query string, opts SearchOptions) []uuid.UUID {
+		opts.SkipHitCount = true
+		hits, err := r.SearchDocuments(ctx, tenant, query, nil, 5, opts)
+		require.NoError(t, err, query)
+		out := []uuid.UUID{}
+		for _, h := range hits {
+			out = append(out, h.ID)
+		}
+		return out
+	}
+
+	assert.Equal(t, []uuid.UUID{both.ID}, ids("walrus teapot", SearchOptions{}), "a note with every word needs no looser search")
+	loose := ids("walrus teapot giraffe", SearchOptions{})
+	require.NotEmpty(t, loose)
+	assert.Equal(t, both.ID, loose[0], "more words rank higher")
+	assert.Equal(t, []uuid.UUID{one.ID}, ids("walrus teapot giraffe", SearchOptions{SpaceID: &space}))
+
+	assert.Empty(t, ids(`"teapot walrus"`, SearchOptions{}), "a quoted phrase stays exact")
+	assert.Empty(t, ids("walrus -teapot", SearchOptions{}), "an excluded word stays excluded")
+	assert.Empty(t, ids("what is the", SearchOptions{}), "only filler words")
+	assert.Empty(t, ids("", SearchOptions{}))
+
+	for _, query := range []string{"it's o'clock \\ C:\\tmp\\x", "a:b* & !c | (d)", "http://x.test/a'b?c=\\1 foo-bar's", strings.Repeat("word ' ", 5000)} {
+		_, err := r.SearchDocuments(ctx, tenant, query, nil, 5, SearchOptions{SkipHitCount: true})
+		assert.NoError(t, err, query)
+	}
 }
 
 func listIDs(t *testing.T, r *Repository, p ListParams) []uuid.UUID {
