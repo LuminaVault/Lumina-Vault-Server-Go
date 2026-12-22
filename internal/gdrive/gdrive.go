@@ -29,6 +29,14 @@ const (
 
 	// maxStalls is how many consecutive PUTs may make no progress.
 	maxStalls = 3
+
+	// PartialSuffix ends the name of a file until UploadZip has checked it.
+	PartialSuffix = ".partial"
+
+	// cleanUpTimeout bounds deleting a file that failed its check, and
+	// cleanUpAfterCancel what of that may run once the caller is cancelled.
+	cleanUpTimeout     = 30 * time.Second
+	cleanUpAfterCancel = 500 * time.Millisecond
 )
 
 var (
@@ -282,12 +290,56 @@ func fill(r io.Reader, buf []byte) (n int, eof bool, err error) {
 
 // UploadZip streams r to Drive with a resumable upload, ChunkSize bytes at a
 // time, and returns the new file's id and size. If r fails, the upload is left
-// unfinished and Drive has no file. A size from Drive that isn't the number of
-// bytes sent is an error.
+// unfinished and Drive has no file.
+//
+// The file is called name+PartialSuffix until Drive has reported the size that
+// was sent, so whatever has the plain name is whole. A file that fails the check,
+// or can't be renamed, is deleted; when that fails too, it keeps the suffix.
 func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Reader) (string, int64, error) {
-	meta, err := json.Marshal(map[string]any{"name": name, "parents": []string{folderID}, "mimeType": zipMime})
+	id, size, sent, err := c.send(ctx, folderID, name+PartialSuffix, r)
 	if err != nil {
 		return "", 0, err
+	}
+	if size >= 0 && size != sent {
+		err = fmt.Errorf("gdrive upload: Drive has %d bytes, %d were sent", size, sent)
+	} else {
+		err = c.rename(ctx, id, name)
+	}
+	if err != nil {
+		c.cleanUp(ctx, id)
+		return "", 0, err
+	}
+	return id, sent, nil
+}
+
+func (c *Client) rename(ctx context.Context, fileID, name string) error {
+	body, err := json.Marshal(map[string]string{"name": name})
+	if err != nil {
+		return err
+	}
+	return c.jsonCall(ctx, "rename", http.MethodPatch, c.base()+"/files/"+url.PathEscape(fileID)+"?fields=id", body, nil)
+}
+
+// cleanUp deletes a file if it can. A cancelled ctx leaves it a moment, because
+// a job that is being stopped would otherwise always leave the file.
+func (c *Client) cleanUp(ctx context.Context, fileID string) {
+	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanUpTimeout)
+	defer cancel()
+	defer context.AfterFunc(ctx, func() {
+		select {
+		case <-time.After(cleanUpAfterCancel):
+			cancel()
+		case <-detached.Done():
+		}
+	})()
+	_ = c.Delete(detached, fileID)
+}
+
+// send uploads r as a file called name. size is what Drive reports, or -1.
+func (c *Client) send(ctx context.Context, folderID, name string, r io.Reader) (id string, size, sent int64, err error) {
+	meta, err := json.Marshal(map[string]any{"name": name, "parents": []string{folderID}, "mimeType": zipMime})
+	if err != nil {
+		return "", 0, 0, err
 	}
 	resp, err := c.do(ctx, c.httpClient(), "start upload", http.MethodPost,
 		c.upload()+"/files?uploadType=resumable&fields=id,size", meta, map[string]string{
@@ -295,15 +347,15 @@ func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Read
 			"X-Upload-Content-Type": zipMime,
 		})
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if !ok(resp) {
-		return "", 0, statusErr("start upload", resp)
+		return "", 0, 0, statusErr("start upload", resp)
 	}
 	session := resp.Header.Get("Location")
 	if session == "" {
-		return "", 0, errors.New("gdrive start upload: no session URL")
+		return "", 0, 0, errors.New("gdrive start upload: no session URL")
 	}
 
 	// Chunk PUTs must not follow redirects: a 308 here means "resume incomplete".
@@ -320,7 +372,7 @@ func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Read
 			var n int
 			n, eof, err = fill(r, buf[have:])
 			if err != nil {
-				return "", 0, fmt.Errorf("gdrive upload: read input: %w", err)
+				return "", 0, 0, fmt.Errorf("gdrive upload: read input: %w", err)
 			}
 			have += n
 		}
@@ -343,23 +395,19 @@ func (c *Client) UploadZip(ctx context.Context, folderID, name string, r io.Read
 			"Content-Range": cr, "Content-Type": zipMime,
 		})
 		if err != nil {
-			return "", 0, err
+			return "", 0, 0, err
 		}
 		id, size, done, acked, err := c.chunkResult(cresp, off, int64(len(chunk)), final)
 		_ = cresp.Body.Close()
 		if err != nil {
-			return "", 0, err
+			return "", 0, 0, err
 		}
 		if done {
-			sent := off + int64(len(chunk))
-			if size >= 0 && size != sent {
-				return "", 0, fmt.Errorf("gdrive upload: Drive has %d bytes, %d were sent", size, sent)
-			}
-			return id, sent, nil
+			return id, size, off + int64(len(chunk)), nil
 		}
 		if acked == 0 {
 			if stalls++; stalls >= maxStalls {
-				return "", 0, errors.New("gdrive upload chunk: server made no progress")
+				return "", 0, 0, errors.New("gdrive upload chunk: server made no progress")
 			}
 		} else {
 			stalls = 0

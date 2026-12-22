@@ -13,6 +13,7 @@ import (
 	"lumina/internal/riverx"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,8 +28,8 @@ const (
 	// fileLayout is a time layout: the file is named for its UTC date.
 	fileLayout = "lumina-2006-01-02.zip"
 
-	// recordTimeout, with unlockTimeout, fits in the 5 s riverx gives a job
-	// that a shutdown has cancelled.
+	// recordTimeout, with unlockTimeout and gdrive's half second to delete a
+	// bad file, fits in the 5 s riverx gives a job that a shutdown has cancelled.
 	recordTimeout = 3 * time.Second
 	// requestTimeout bounds one Drive request. The largest sends 8 MiB, which
 	// this allows at 14 KiB/s.
@@ -355,7 +356,8 @@ func userGone(err error) bool {
 }
 
 // prune deletes the backups beyond the newest keep, and never the one just
-// uploaded.
+// uploaded. It also deletes what an upload that failed its check left behind,
+// which is not a backup and so is not counted.
 func (w *Worker) prune(ctx context.Context, drive Drive, tenant uuid.UUID, folder, uploaded string) error {
 	row, err := w.q.GetSettings(ctx, tenant)
 	if err != nil {
@@ -368,10 +370,12 @@ func (w *Worker) prune(ctx context.Context, drive Drive, tenant uuid.UUID, folde
 	kept := 0
 	var failed error
 	for _, f := range files {
-		if _, err := time.Parse(fileLayout, f.Name); err != nil {
+		name, partial := strings.CutSuffix(f.Name, gdrive.PartialSuffix)
+		if _, err := time.Parse(fileLayout, name); err != nil {
 			continue // not a backup's name
 		}
-		if kept < int(row.Keep) || f.ID == uploaded {
+		// The list may not show the last upload's new name yet.
+		if f.ID == uploaded || !partial && kept < int(row.Keep) {
 			kept++
 			continue
 		}

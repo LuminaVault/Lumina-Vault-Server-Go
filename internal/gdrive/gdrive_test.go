@@ -3,17 +3,20 @@ package gdrive
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func newClient(t *testing.T, h http.Handler) (*Client, *int32) {
@@ -209,6 +212,7 @@ type uploadStub struct {
 	mu   sync.Mutex
 	puts []putRec
 	kept []byte // the bytes the server stored, in order
+	name string // of the finished file
 }
 
 func (s *uploadStub) snapshot() ([]putRec, []byte) {
@@ -235,7 +239,7 @@ func (s *uploadStub) handler(t *testing.T, keep func(i int) int) http.Handler {
 				t.Errorf("X-Upload-Content-Type missing")
 			}
 			b, _ := io.ReadAll(r.Body)
-			if !strings.Contains(string(b), `"parents":["fold"]`) || !strings.Contains(string(b), `"name":"lumina-x.zip"`) {
+			if !strings.Contains(string(b), `"parents":["fold"]`) || !strings.Contains(string(b), `"name":"lumina-x.zip.partial"`) {
 				t.Errorf("metadata %s", b)
 			}
 			w.Header().Set("Location", "http://"+r.Host+sessionPath)
@@ -262,6 +266,17 @@ func (s *uploadStub) handler(t *testing.T, keep func(i int) int) http.Handler {
 				w.Header().Set("Range", "bytes=0-"+strconv.Itoa(len(s.kept)-1))
 			}
 			w.WriteHeader(308)
+		case r.Method == http.MethodPatch && r.URL.Path == "/drive/files/file1":
+			var meta struct {
+				Name string `json:"name"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&meta); err != nil {
+				t.Error(err)
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.name = meta.Name
+			_, _ = io.WriteString(w, `{"id":"file1"}`)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL)
 		}
@@ -310,6 +325,9 @@ func TestUploadZipInChunks(t *testing.T) {
 	}
 	if !bytes.Equal(kept, data) {
 		t.Error("stored bytes differ from the input")
+	}
+	if s.name != "lumina-x.zip" {
+		t.Errorf("finished under the name %q", s.name)
 	}
 }
 
@@ -368,9 +386,9 @@ func TestUploadZipRefreshesTheTokenPerChunk(t *testing.T) {
 	if _, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
-	// 1 session request + 3 chunk PUTs.
-	if got := atomic.LoadInt32(tokens); got != 4 {
-		t.Fatalf("Token called %d times, want 4", got)
+	// 1 session request + 3 chunk PUTs + 1 rename.
+	if got := atomic.LoadInt32(tokens); got != 5 {
+		t.Fatalf("Token called %d times, want 5", got)
 	}
 	puts, _ := s.snapshot()
 	seen := map[string]bool{}
@@ -552,10 +570,17 @@ func TestUploadZipSizeMismatchIsAnError(t *testing.T) {
 		"the same":  {`{"id":"f","size":"5"}`, true},
 		"not given": {`{"id":"f"}`, true},
 	} {
-		client := onChunkPut(t, func(w http.ResponseWriter, r *http.Request) {
+		client, _ := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
-			_, _ = io.WriteString(w, c.answer)
-		})
+			switch r.Method {
+			case http.MethodPost:
+				w.Header().Set("Location", "http://"+r.Host+sessionPath)
+			case http.MethodPut:
+				_, _ = io.WriteString(w, c.answer)
+			default:
+				_, _ = io.WriteString(w, `{}`)
+			}
+		}))
 		id, size, err := client.UploadZip(context.Background(), "fold", "lumina-x.zip", strings.NewReader("bytes"))
 		if c.ok && (err != nil || id != "f" || size != 5) {
 			t.Errorf("%s: %q, %d, %v", name, id, size, err)
@@ -563,6 +588,108 @@ func TestUploadZipSizeMismatchIsAnError(t *testing.T) {
 		if !c.ok && (err == nil || id != "") {
 			t.Errorf("%s: %q, %v", name, id, err)
 		}
+	}
+}
+
+// afterUpload finishes every upload as file "bad" of size bytes, and records and
+// hands on what follows.
+func afterUpload(t *testing.T, size int, next http.HandlerFunc) (c *Client, seen func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var got []string
+	stub := (&uploadStub{}).handler(t, keepAll)
+	c, _ = newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			stub.ServeHTTP(w, r)
+		case http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			_, _ = fmt.Fprintf(w, `{"id":"bad","size":"%d"}`, size)
+		default:
+			mu.Lock()
+			got = append(got, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			next(w, r)
+		}
+	}))
+	return c, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(got)
+	}
+}
+
+func TestUploadZipDeletesAFileOfAnotherSize(t *testing.T) {
+	for _, code := range []int{http.StatusNoContent, http.StatusInternalServerError} {
+		c, seen := afterUpload(t, 4, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			if code != http.StatusNoContent {
+				_, _ = io.WriteString(w, "SECRET google text")
+			}
+		})
+		_, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", strings.NewReader("bytes"))
+		if err == nil || !strings.Contains(err.Error(), "5 were sent") {
+			t.Errorf("delete answers %d: err=%v", code, err)
+		}
+		if got := seen(); !slices.Equal(got, []string{"DELETE /drive/files/bad"}) {
+			t.Errorf("delete answers %d: requests %v", code, got)
+		}
+	}
+}
+
+func TestUploadZipDeletesAFileItCannotRename(t *testing.T) {
+	c, seen := afterUpload(t, 5, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	_, _, err := c.UploadZip(context.Background(), "fold", "lumina-x.zip", strings.NewReader("bytes"))
+	var status *StatusError
+	if !errors.As(err, &status) || status.Code != http.StatusServiceUnavailable {
+		t.Errorf("err=%v", err)
+	}
+	if got := seen(); !slices.Equal(got, []string{"PATCH /drive/files/bad", "DELETE /drive/files/bad"}) {
+		t.Errorf("requests %v", got)
+	}
+}
+
+// The job is cancelled during the rename: the file still goes.
+func TestUploadZipCleansUpAfterACancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, seen := afterUpload(t, 5, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			_, _ = io.Copy(io.Discard, r.Body)
+			cancel()
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	_, _, err := c.UploadZip(ctx, "fold", "lumina-x.zip", strings.NewReader("bytes"))
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err=%v", err)
+	}
+	if got := seen(); !slices.Contains(got, "DELETE /drive/files/bad") {
+		t.Errorf("requests %v", got)
+	}
+}
+
+func TestUploadZipCleanUpIsBounded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, _ := afterUpload(t, 4, func(_ http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	})
+	start := time.Now()
+	if _, _, err := c.UploadZip(ctx, "fold", "lumina-x.zip", strings.NewReader("bytes")); err == nil {
+		t.Error("no error")
+	}
+	if d := time.Since(start); d > cleanUpAfterCancel+2*time.Second {
+		t.Errorf("held a cancelled job for %s", d)
 	}
 }
 

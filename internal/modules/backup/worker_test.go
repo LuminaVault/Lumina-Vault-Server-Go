@@ -57,6 +57,7 @@ type stubGoogle struct {
 	files       []driveFile // oldest first
 	uploads     []driveFile // started; number n is at /session/n
 	nextID      int
+	short       int      // how many bytes too few a finished upload reports
 	requests    []string // Drive requests, "METHOD /path"
 	auths       []string
 	tokenStatus int
@@ -104,6 +105,17 @@ func (s *stubGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodDelete && isFile:
 		s.files = slices.DeleteFunc(s.files, func(f driveFile) bool { return f.id == id })
 		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodPatch && isFile:
+		i := slices.IndexFunc(s.files, func(f driveFile) bool { return f.id == id })
+		var meta struct {
+			Name string `json:"name"`
+		}
+		if i < 0 || json.Unmarshal(body, &meta) != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.files[i].name = meta.Name
+		_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
 	case r.Method == http.MethodPost && r.URL.Path == "/drive/files":
 		s.nextID++
 		s.folders = append(s.folders, "folder-"+strconv.Itoa(s.nextID))
@@ -152,7 +164,7 @@ func (s *stubGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f := *up
 		f.id, f.created = "file-"+strconv.Itoa(s.nextID), time.Now()
 		s.files = append(s.files, f)
-		_, _ = fmt.Fprintf(w, `{"id":%q,"size":"%d"}`, f.id, len(f.body))
+		_, _ = fmt.Fprintf(w, `{"id":%q,"size":"%d"}`, f.id, len(f.body)-s.short)
 	default:
 		w.WriteHeader(http.StatusTeapot)
 	}
@@ -302,7 +314,9 @@ func TestWorker(t *testing.T) {
 		{"over the zip limits is too_large", testTooLarge},
 		{"an oversized vault sends no vault file", testOversizedVault},
 		{"a token that expires during an upload is refreshed", testTokenExpiresMidUpload},
-		{"a size that differs in Drive is failed and prunes nothing", testSizeMismatch},
+		{"a file of another size is deleted and prunes nothing", testSizeMismatch},
+		{"a file of another size that stays costs no good copy", testSizeMismatchStays},
+		{"a file that is not renamed is never a copy", testRenameFails},
 		{"an unknown error is failed and retried", testUnknownError},
 		{"a failed export is failed and uploads nothing", testExportFails},
 		{"an export that fails like an end of file is failed", testExportEOF},
@@ -592,12 +606,54 @@ func testSizeMismatch(t *testing.T, v workerEnv) {
 	require.NoError(t, v.manual(u))
 	v.exec(`UPDATE drive_backup_settings SET keep = 1 WHERE tenant_id = $1`, u)
 	good, before := v.stub.stored(), v.row(u)
-	v.stub.refuse("PUT /session", http.StatusOK, `{"id":"cut-off","size":"4"}`)
+	v.stub.set(func(s *stubGoogle) { s.short = 1 })
 	requireRetried(t, v.manual(u), "drive backup: upload failed")
 	row := v.row(u)
 	require.Equal(t, "failed", *row.LastStatus)
 	require.Equal(t, before.LastOkAt, row.LastOkAt)
 	require.Equal(t, before.LastFileID, row.LastFileID)
+	require.Equal(t, good, v.stub.stored())
+}
+
+func fileIDs(files []driveFile) (ids []string) {
+	for _, f := range files {
+		ids = append(ids, f.id)
+	}
+	return ids
+}
+
+func testSizeMismatchStays(t *testing.T, v workerEnv) {
+	u := v.connected()
+	for range 3 {
+		require.NoError(t, v.manual(u))
+	}
+	good := fileIDs(v.stub.stored())
+	require.Len(t, good, 3)
+
+	v.stub.set(func(s *stubGoogle) { s.short = 1 })
+	v.stub.refuse("DELETE /drive/files/", http.StatusInternalServerError, "")
+	for range 4 { // more than are kept
+		requireRetried(t, v.manual(u), "drive backup: upload failed")
+	}
+	require.Len(t, v.stub.stored(), 7)
+
+	v.stub.set(func(s *stubGoogle) { s.short, s.intercept = 0, nil })
+	require.NoError(t, v.manual(u))
+	files := v.stub.stored()
+	require.Equal(t, append(good[1:], *v.row(u).LastFileID), fileIDs(files), "the oldest good copy and every bad file are gone")
+	for _, f := range files {
+		_, err := time.Parse("lumina-2006-01-02.zip", f.name)
+		require.NoError(t, err)
+	}
+}
+
+func testRenameFails(t *testing.T, v workerEnv) {
+	u := v.connected()
+	require.NoError(t, v.manual(u))
+	good := v.stub.stored()
+	v.stub.refuse("PATCH /drive/files/", http.StatusServiceUnavailable, "")
+	requireRetried(t, v.manual(u), "drive backup: upload failed (HTTP 503)")
+	require.Equal(t, "failed", *v.row(u).LastStatus)
 	require.Equal(t, good, v.stub.stored())
 }
 
