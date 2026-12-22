@@ -251,7 +251,7 @@ func TestSpacesAtTheEdgesOfASegment(t *testing.T) {
 // encoded slash, dot segments in any encoding, NUL, control characters and
 // anything encoded twice are 400s on every method, and touch nothing.
 func TestCatchAllAttacks(t *testing.T) {
-	// The files routes allow 30 requests a minute: the limiter's clock moves on
+	// The files routes limit requests per minute: the limiter's clock moves on
 	// between cases.
 	limits, clock := ratelimit.NewStore(), time.Now()
 	limits.SetClock(func() time.Time { return clock })

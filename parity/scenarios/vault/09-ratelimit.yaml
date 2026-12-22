@@ -1,4 +1,7 @@
-# /v1/vault/files shares one bucket: 30 per minute per user, then 429 on any route.
+# Swift shares one bucket of 30 a minute between every /v1/vault/files route. Go
+# gives reads and writes budgets of their own, both larger, so the two part ways
+# at request 31: up to there both answer, and past it only the Go tests apply
+# (TestReadsAndWritesHaveTheirOwnLimits in internal/modules/vault).
 module: vault
 steps:
   - name: request 1
@@ -91,13 +94,6 @@ steps:
   - name: request 30
     as: vault_lim
     request: {method: GET, path: /v1/vault/files}
-  - name: request 31 is over
-    as: vault_lim
-    request: {method: GET, path: /v1/vault/files}
-    headers: [Retry-After]
-  - name: another route in the group is over too
-    as: vault_lim
-    request: {method: POST, path: "/v1/vault/files?path=a.md", raw: "x", headers: {Content-Type: text/markdown}}
-  - name: a route outside the group is not
+  - name: a route outside the group answers
     as: vault_lim
     request: {method: GET, path: /v1/vault/status}
