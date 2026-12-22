@@ -37,24 +37,41 @@ func (h *Hybrid) Search(ctx context.Context, tenant uuid.UUID, query string, que
 		})
 	}
 
-	exact, err := mergeArms(ctx, tenant, limit, chunkArm, func() ([]memorystore.SearchResult, error) {
-		return h.memories.LexicalSearch(ctx, tenant, query, limit, opts)
-	})
-	if err != nil || memorystore.HasOwnHit(exact) || !memorystore.AllowsAnyWord(query) {
-		return exact, err
-	}
-	// No note of the user's has every word. A question seldom does ("what does my
-	// note say about ..."), so look for any of them, and keep the exact hits last:
-	// they are earlier answers.
-	loose, err := mergeArms(ctx, tenant, limit, func() ([]memorystore.SearchResult, error) {
-		return h.chunks.AnyWordSearch(ctx, tenant, query, limit, opts.SpaceID)
-	}, func() ([]memorystore.SearchResult, error) {
-		return h.memories.AnyWordSearch(ctx, tenant, query, limit, opts)
+	// Count the document arm's hits once, when it is known which search they came from.
+	quiet := opts
+	quiet.SkipHitCount = true
+	var counted []memorystore.SearchResult
+	hits, err := mergeArms(ctx, tenant, limit, chunkArm, func() (found []memorystore.SearchResult, err error) {
+		found, err = h.memories.LexicalSearch(ctx, tenant, query, limit, quiet)
+		counted = found
+		return found, err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return MergeHits(loose, exact, limit), nil
+	if !memorystore.HasOwnHit(hits) && memorystore.AllowsAnyWord(query) {
+		// No note of the user's has every word. A question seldom does ("what does my
+		// note say about ..."), so look for any of them, and keep the exact hits last:
+		// they are earlier answers.
+		loose, err := mergeArms(ctx, tenant, limit, func() ([]memorystore.SearchResult, error) {
+			return h.chunks.AnyWordSearch(ctx, tenant, query, limit, opts.SpaceID)
+		}, func() (found []memorystore.SearchResult, err error) {
+			found, err = h.memories.AnyWordSearch(ctx, tenant, query, limit, quiet)
+			if len(found) > 0 {
+				counted = found
+			}
+			return found, err
+		})
+		if err != nil {
+			// The exact search worked, so its answer stands.
+			slog.ErrorContext(ctx, fmt.Sprintf("memory.search.anyWordFailed tenant=%s: %v", tenant, err))
+		}
+		hits = MergeHits(loose, hits, limit)
+	}
+	if !opts.SkipHitCount {
+		h.memories.CountHits(ctx, counted)
+	}
+	return hits, nil
 }
 
 // mergeArms runs the chunk arm beside the document arm and merges what they find.

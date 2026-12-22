@@ -211,7 +211,7 @@ func (r *ChunkRepository) hybridSearch(ctx context.Context, tenant uuid.UUID, qu
 const anyWordSQL = `
 		WITH ` + memorystore.AnyWordTermsCTE + `,
 		matches AS (
-			SELECT c.chunk_id, m.origin_kind, count(*) OVER (PARTITION BY t.query::text) AS holders
+			SELECT c.chunk_id AS id, m.origin_kind, count(*) OVER (PARTITION BY t.query::text) AS holders
 			FROM terms t
 			JOIN memory_chunks c ON c.content_tsv @@ t.query
 			JOIN memories m ON m.id = c.memory_id
@@ -221,17 +221,9 @@ const anyWordSQL = `
 			  AND m.review_state <> 'rejected'
 		),
 		total AS (
-			SELECT count(*)::float8 AS chunks FROM memory_chunks WHERE tenant_id = $2
+			SELECT count(*)::float8 AS rows FROM memory_chunks WHERE tenant_id = $2
 		),
-		scored AS (
-			SELECT chunk_id, origin_kind IN ('chat', 'query') AS is_output, sum(ln(1 + total.chunks / holders)) AS score
-			FROM matches CROSS JOIN total
-			GROUP BY chunk_id, origin_kind
-		),
-		ranked AS (
-			SELECT chunk_id, score, COALESCE(max(score) FILTER (WHERE NOT is_output) OVER (), max(score) OVER ()) AS best
-			FROM scored
-		)
+		` + memorystore.AnyWordRankCTEs + `
 		SELECT c.chunk_id,
 		       c.document_id,
 		       c.memory_id,
@@ -250,11 +242,11 @@ const anyWordSQL = `
 		       ts_headline('english', c.text, (SELECT string_agg(query::text, ' | ')::tsquery FROM terms),
 		                   'MaxFragments=2, MinWords=8, MaxWords=32, StartSel=[, StopSel=]')
 		FROM ranked s
-		JOIN memory_chunks c ON c.chunk_id = s.chunk_id
+		JOIN memory_chunks c ON c.chunk_id = s.id
 		JOIN memories m ON m.id = c.memory_id
 		WHERE c.tenant_id = $2
-		  AND s.score >= s.best * $5::float8
-		ORDER BY m.origin_kind IN ('chat', 'query'), s.score DESC, c.created_at DESC
+		  AND s.rarest >= s.best * $5::float8
+		ORDER BY s.is_output, s.score DESC, c.created_at DESC
 		LIMIT $4`
 
 // AnyWordSearch finds the chunks that hold any word of query, for a question whose

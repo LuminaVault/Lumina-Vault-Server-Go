@@ -35,6 +35,8 @@ func TestAgainstPostgres(t *testing.T) {
 		"SearchDocumentsPicksThePath":      testSearchDocuments,
 		"NaturalQuestionsFindNotes":        testNaturalQuestions,
 		"NaturalQuestionInASmallVault":     testNaturalQuestionSmallVault,
+		"AskingWordsDoNotOutvoteTheName":   testAskingWords,
+		"AnyWordSearchCountsOneHit":        testAnyWordHitCount,
 		"AnyWordSearchRanksAndFilters":     testAnyWordSearch,
 		"ListPaginatedDefaults":            testListDefaults,
 		"ListPaginatedFilters":             testListFilters,
@@ -323,7 +325,7 @@ func testNaturalQuestions(t *testing.T, pool *pgxpool.Pool) {
 }
 
 // A new user has a few notes, where "say" is as rare as the name asked for. The note
-// must still be among the hits.
+// must still be found.
 func testNaturalQuestionSmallVault(t *testing.T, pool *pgxpool.Pool) {
 	tenant := newTenant(t, pool)
 	r := New(pool, nil)
@@ -337,8 +339,50 @@ func testNaturalQuestionSmallVault(t *testing.T, pool *pgxpool.Pool) {
 	for _, h := range hits {
 		ids = append(ids, h.ID)
 	}
+	assert.Equal(t, []uuid.UUID{note.ID}, ids, "a note that shares only the asking words stays out")
+}
+
+// Asking words are not what the question is about, so they do not outvote the name.
+func testAskingWords(t *testing.T, pool *pgxpool.Pool) {
+	tenant := newTenant(t, pool)
+	r := New(pool, nil)
+	note := create(t, r, CreateParams{Tenant: tenant, Content: "The zebralamp is kept in the blue cupboard."})
+	create(t, r, CreateParams{Tenant: tenant, Content: "Please remind Ana today: they say the note is late."})
+	create(t, r, CreateParams{Tenant: tenant, Content: "Lunch at noon."})
+	first := func(query string, limit int) uuid.UUID {
+		hits, err := r.SearchDocuments(context.Background(), tenant, query, nil, limit, SearchOptions{SkipHitCount: true})
+		require.NoError(t, err, query)
+		require.NotEmpty(t, hits, query)
+		return hits[0].ID
+	}
+
+	assert.Equal(t, note.ID, first("What does my zebralamp note say?", 1))
+	assert.Equal(t, note.ID, first(`What does my "zebralamp" note say?`, 1), "one quoted word is not a phrase")
+	hits, err := r.SearchDocuments(context.Background(), tenant, "Can you please remind me what my note says about the zebralamp today?", nil, 5, SearchOptions{SkipHitCount: true})
+	require.NoError(t, err)
+	ids := []uuid.UUID{}
+	for _, h := range hits {
+		ids = append(ids, h.ID)
+	}
 	assert.Contains(t, ids, note.ID)
-	assert.Len(t, ids, 2, "a note that shares no word stays out")
+}
+
+// One search counts one hit, whichever step found it.
+func testAnyWordHitCount(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	r := New(pool, nil)
+	note := create(t, r, CreateParams{Tenant: tenant, Content: "The zebralamp is kept in the blue cupboard."})
+	contribution := ModelContribution(OperationCreate, SourceChat, strPtr("p"), strPtr("m"), nil)
+	answer := create(t, r, CreateParams{Tenant: tenant, Content: "I cannot say what your zebralamp note is about.", Contribution: &contribution})
+
+	_, err := r.SearchDocuments(ctx, tenant, "What does my zebralamp note say?", nil, 5, SearchOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), hitCount(t, pool, note.ID))
+	assert.Equal(t, int64(1), hitCount(t, pool, answer.ID))
+	_, err = r.SearchDocuments(ctx, tenant, "blue cupboard", nil, 5, SearchOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), hitCount(t, pool, note.ID), "an exact hit counts too")
 }
 
 func testAnyWordSearch(t *testing.T, pool *pgxpool.Pool) {
