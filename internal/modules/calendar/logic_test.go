@@ -210,6 +210,22 @@ func TestScopeChecksReadTheSpaceSeparatedGrant(t *testing.T) {
 	require.Equal(t, "a b", removeScope("x", "a  x b"), "split collapses runs of spaces")
 }
 
+func TestDriveScopeHelpers(t *testing.T) {
+	s := "a https://www.googleapis.com/auth/drive.file b"
+	require.True(t, grants(&s, scopeDriveFile))
+	require.False(t, grants(ptr(scopeCalendarConnect), scopeDriveFile))
+	require.False(t, grants(ptr("https://www.googleapis.com/auth/drive.filex"), scopeDriveFile))
+	require.True(t, grants(ptr("https://www.googleapis.com/auth/drive"), scopeDriveFile))
+	require.Equal(t, "a b", withoutDrive(s))
+	require.Equal(t, "a drive.file-url b", withoutDrive("a drive.file-url b"))
+	require.Equal(t, "https://www.googleapis.com/auth/drive.file openid email", PurposeDrive.scope())
+	// Revoke only when nothing else uses the grant.
+	all := "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.file"
+	require.True(t, servesOtherThan(all, scopeDriveFile))
+	require.False(t, servesOtherThan(scopeDriveFile+" openid", scopeDriveFile))
+	require.True(t, servesOtherThan(scopeCalendarEvents+" "+scopeDriveFile, scopeCalendarEvents))
+}
+
 func TestTokenResponseWithoutScopeKeepsTheOldGrantAndAddsTheNewOne(t *testing.T) {
 	merged := effectiveScope(nil, ptr(scopeCalendarConnect), scopeGmailConnect)
 	require.True(t, grants(&merged, scopeCalendarEvents))

@@ -46,6 +46,9 @@ const (
 	sigCentralHeader    = 0x02014b50
 	sigDataDescriptor   = 0x08074b50
 	sigEndOfCentralDir  = 0x06054b50
+	localHeaderBytes    = 30 // and the name
+	centralHeaderBytes  = 46 // and the name
+	descriptorBytes     = 16
 	maxZipEntries       = 0xffff
 	swiftISO8601Seconds = "2006-01-02T15:04:05Z"
 )
@@ -72,7 +75,7 @@ func (m *Module) export(c *echo.Context) error {
 	w.Header().Set("Content-Disposition", `attachment; filename="vault-`+ids.Upper(id)+`.zip"`)
 	w.WriteHeader(http.StatusOK)
 	stream := &zipStream{w: w}
-	if err := m.streamExport(ctx, stream, user, since); err != nil {
+	if err := m.streamExport(ctx, stream, user, since, false); err != nil {
 		slog.ErrorContext(ctx, "vault export aborted", "tenant", ids.Upper(id), "error", err)
 		panic(http.ErrAbortHandler)
 	}
@@ -80,16 +83,85 @@ func (m *Module) export(c *echo.Context) error {
 	return nil
 }
 
-func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow, since *time.Time) error {
+// ErrExportTooLarge is returned when the archive would pass a zip32 limit: more
+// than 4 GiB, or more than 65,535 entries.
+var ErrExportTooLarge = errors.New("vault export too large for zip32")
+
+// errVaultFilesMissing is a vault whose files are in the table and not on disk.
+var errVaultFilesMissing = errors.New("vault export: the vault's files are not on disk")
+
+// WriteExport writes the archive GET /v1/vault/export serves (no since filter) for
+// the personal vault of user tenant to w. A zip32 limit failure matches
+// ErrExportTooLarge. An unknown user is the wrapped lookup error.
+//
+// It is strict where the route, like Swift, leaves out what it can't read: a
+// backup replaces older ones, so a file that can't be read is an error here.
+func (m *Module) WriteExport(ctx context.Context, w io.Writer, tenant uuid.UUID) error {
+	user, err := m.q.User(ctx, tenant)
+	if err != nil {
+		return fmt.Errorf("vault export: load user: %w", err)
+	}
+	return m.streamExport(ctx, &zipStream{w: w}, user, nil, true)
+}
+
+// checkRaw reports whether there is a raw/ to walk, for a strict export. With
+// none, or an empty one, the table decides: no rows is a vault with no files,
+// and rows mean the files are elsewhere, as when the volume is not mounted. A raw/
+// that can't be looked at is an error whatever the table says.
+//
+// It asks only whether there is anything at all, because single rows and files
+// do differ: deleting a Space keeps its rows, for one. So it can't see every
+// loss. The lapse job moves an archived user's folder to cold storage and
+// nothing moves it back; once such a user has renewed and written one new file,
+// raw/ is not empty and the older files are missed.
+func (m *Module) checkRaw(ctx context.Context, tenant uuid.UUID, rawRoot string) (bool, error) {
+	info, err := os.Lstat(rawRoot)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err // not known to be missing, and the table lists no SOUL.md
+	}
+	if err == nil {
+		if !info.IsDir() { // the walk would not follow a link
+			return false, errors.New("vault export: raw is not a directory")
+		}
+		entries, err := os.ReadDir(rawRoot)
+		if err != nil {
+			return false, err
+		}
+		if len(entries) > 0 {
+			return true, nil
+		}
+	}
+	listed, err := m.q.HasExportableFiles(ctx, tenant)
+	if err != nil {
+		return false, err
+	}
+	if listed {
+		return false, errVaultFilesMissing
+	}
+	return false, nil
+}
+
+func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow, since *time.Time, strict bool) error {
 	exportedAt := m.now()
 	rawRoot := m.paths.Raw(user.ID)
+	var hasRaw bool
+	if strict {
+		// First, so that a vault that isn't there fails before anything is sent.
+		var err error
+		if hasRaw, err = m.checkRaw(ctx, user.ID, rawRoot); err != nil {
+			return err
+		}
+	}
 
 	if err := z.storedEntry("README.md", []byte(exportReadme(exportedAt)), exportedAt); err != nil {
 		return err
 	}
 	// Prefer the file on disk. Accounts older than SOULService have none, and get
 	// a manifest built here.
-	soulData, soulTime := m.soulForExport(rawRoot, user, exportedAt)
+	soulData, soulTime, err := m.soulForExport(rawRoot, user, exportedAt)
+	if err != nil && strict {
+		return err
+	}
 	if err := z.storedEntry(soul.FileName, soulData, soulTime); err != nil {
 		return err
 	}
@@ -102,9 +174,15 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 	if err := m.agentRoomsEntries(ctx, z, user.ID, since, exportedAt); err != nil {
 		return err
 	}
-	if vaultfiles.Exists(rawRoot) {
-		files, err := enumerateRawFiles(rawRoot, since)
+	if !strict {
+		hasRaw = vaultfiles.Exists(rawRoot)
+	}
+	if hasRaw {
+		files, err := enumerateRawFiles(rawRoot, since, strict)
 		if err != nil {
+			return err
+		}
+		if err := z.fits(files); err != nil {
 			return err
 		}
 		for _, f := range files {
@@ -116,19 +194,26 @@ func (m *Module) streamExport(ctx context.Context, z *zipStream, user db.UserRow
 	return z.finish()
 }
 
-func (m *Module) soulForExport(rawRoot string, user db.UserRow, exportedAt time.Time) ([]byte, time.Time) {
+// soulForExport returns raw/SOUL.md, or a manifest built here when it can't be
+// read. The error says why, and is nil when there is no such file.
+func (m *Module) soulForExport(rawRoot string, user db.UserRow, exportedAt time.Time) ([]byte, time.Time, error) {
 	path := filepath.Join(rawRoot, soul.FileName)
-	if data, err := os.ReadFile(path); err == nil { //nolint:gosec // a fixed name under the tenant's raw directory
-		if info, err := os.Stat(path); err == nil {
-			return data, info.ModTime()
+	data, err := os.ReadFile(path) //nolint:gosec // a fixed name under the tenant's raw directory
+	if err == nil {
+		info, err := os.Stat(path)
+		if err != nil {
+			return data, exportedAt, err
 		}
-		return data, exportedAt
+		return data, info.ModTime(), nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
 	}
 	modTime := exportedAt
 	if user.UpdatedAt != nil {
 		modTime = *user.UpdatedAt
 	}
-	return []byte(buildSoulManifest(user, exportedAt)), modTime
+	return []byte(buildSoulManifest(user, exportedAt)), modTime, err
 }
 
 // buildSoulManifest is VaultExportService.buildSoulMarkdown.
@@ -334,10 +419,15 @@ type rawFile struct {
 // aren't entered. Only regular files count, so a symlink is never followed out of
 // the vault. Soft-deleted files and raw/SOUL.md stay out, the latter because it's
 // already at the root. Sorted by relative path.
-func enumerateRawFiles(rawRoot string, since *time.Time) ([]rawFile, error) {
+//
+// Not strict, it passes over what it can't read, as Swift does.
+func enumerateRawFiles(rawRoot string, since *time.Time, strict bool) ([]rawFile, error) {
 	var out []rawFile
 	err := filepath.WalkDir(rawRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if strict {
+				return err
+			}
 			// The enumerator has no error handler, so it carries on.
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
@@ -352,6 +442,9 @@ func enumerateRawFiles(rawRoot string, since *time.Time) ([]rawFile, error) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if strict && d.IsDir() && filepath.Dir(path) == rawRoot && strings.HasPrefix(d.Name(), "_deleted_") {
+			return filepath.SkipDir // a deleted Space: nothing in it is taken, so it needn't be readable
 		}
 		if !d.Type().IsRegular() {
 			return nil
@@ -396,7 +489,36 @@ type zipEntry struct {
 	descriptor       bool
 }
 
+// fits is ErrExportTooLarge when the archive can't hold files, going by their
+// listed sizes, so that a vault over the limit isn't sent up to it first. It
+// counts what finish does: everything but the end record.
+func (z *zipStream) fits(files []rawFile) error {
+	if n := len(z.entries) + len(files); n > maxZipEntries {
+		return fmt.Errorf("%w: vault export has %d entries, over the zip32 limit", ErrExportTooLarge, n)
+	}
+	total := z.offset
+	for _, e := range z.entries {
+		total += uint64(centralHeaderBytes + len(e.name)) //nolint:gosec // never negative
+	}
+	for _, f := range files {
+		name := len("raw/") + len(f.relativePath)
+		total += uint64(localHeaderBytes+name+descriptorBytes+centralHeaderBytes+name) + uint64(f.size) //nolint:gosec // never negative
+	}
+	if total > maxZipBytes {
+		return fmt.Errorf("%w: vault export exceeds 4 GiB zip32 limit", ErrExportTooLarge)
+	}
+	return nil
+}
+
+// write is ErrExportTooLarge, with nothing written, once b would pass the limit.
 func (z *zipStream) write(b []byte) error {
+	if z.offset+uint64(len(b)) > maxZipBytes {
+		return fmt.Errorf("%w: vault export exceeds 4 GiB zip32 limit", ErrExportTooLarge)
+	}
+	return z.writeUnchecked(b)
+}
+
+func (z *zipStream) writeUnchecked(b []byte) error {
 	z.offset += uint64(len(b))
 	_, err := z.w.Write(b)
 	return err
@@ -409,7 +531,7 @@ func (z *zipStream) write(b []byte) error {
 // claims a descriptor that doesn't exist, and the central directory says otherwise.
 func (z *zipStream) storedEntry(name string, data []byte, modTime time.Time) error {
 	if int64(len(data)) > maxZipBytes {
-		return fmt.Errorf("synthesized entry exceeds zip32 limit: %s", name)
+		return fmt.Errorf("%w: synthesized entry exceeds zip32 limit: %s", ErrExportTooLarge, name)
 	}
 	dosTime, dosDate := dosDateTime(modTime)
 	sum := crc32.ChecksumIEEE(data)
@@ -447,7 +569,7 @@ func (z *zipStream) beginEntry(name string, modTime time.Time) (*openEntry, erro
 func (e *openEntry) write(b []byte) error {
 	e.written += int64(len(b))
 	if e.written > maxZipBytes {
-		return errors.New("synthesized entry exceeds zip32 limit")
+		return fmt.Errorf("%w: synthesized entry exceeds zip32 limit", ErrExportTooLarge)
 	}
 	e.crc = crc32.Update(e.crc, crc32.IEEETable, b)
 	return e.z.write(b)
@@ -456,7 +578,7 @@ func (e *openEntry) write(b []byte) error {
 func (e *openEntry) end() error {
 	e.entry.crc = e.crc
 	e.entry.size = clampUint32(uint64(e.written)) //nolint:gosec // written is never negative
-	descriptor := make([]byte, 0, 16)
+	descriptor := make([]byte, 0, descriptorBytes)
 	descriptor = binary.LittleEndian.AppendUint32(descriptor, sigDataDescriptor)
 	descriptor = binary.LittleEndian.AppendUint32(descriptor, e.entry.crc)
 	descriptor = binary.LittleEndian.AppendUint32(descriptor, e.entry.size)
@@ -472,7 +594,7 @@ func (e *openEntry) end() error {
 // listed stops the export rather than make a corrupt archive.
 func (z *zipStream) fileEntry(name, path string, size int64, modTime time.Time) error {
 	if size > maxZipBytes {
-		return fmt.Errorf("vault entry exceeds 4 GiB zip32 limit: %s", name)
+		return fmt.Errorf("%w: vault entry exceeds 4 GiB zip32 limit: %s", ErrExportTooLarge, name)
 	}
 	entry, err := z.beginEntry(name, modTime)
 	if err != nil {
@@ -509,7 +631,7 @@ func (z *zipStream) fileEntry(name, path string, size int64, modTime time.Time) 
 // Here only this export fails.
 func (z *zipStream) finish() error {
 	if len(z.entries) > maxZipEntries {
-		return fmt.Errorf("vault export has %d entries, over the zip32 limit", len(z.entries))
+		return fmt.Errorf("%w: vault export has %d entries, over the zip32 limit", ErrExportTooLarge, len(z.entries))
 	}
 	start := z.offset
 	for _, e := range z.entries {
@@ -518,19 +640,16 @@ func (z *zipStream) finish() error {
 		}
 	}
 	size := z.offset - start
-	if z.offset > maxZipBytes {
-		return errors.New("vault export exceeds 4 GiB zip32 limit")
-	}
 	end := make([]byte, 0, 22)
 	end = binary.LittleEndian.AppendUint32(end, sigEndOfCentralDir)
 	end = binary.LittleEndian.AppendUint16(end, 0)                      // disk
 	end = binary.LittleEndian.AppendUint16(end, 0)                      // disk where the directory starts
 	end = binary.LittleEndian.AppendUint16(end, uint16(len(z.entries))) //nolint:gosec // checked above
 	end = binary.LittleEndian.AppendUint16(end, uint16(len(z.entries))) //nolint:gosec // checked above
-	end = binary.LittleEndian.AppendUint32(end, uint32(size))           //nolint:gosec // checked above
-	end = binary.LittleEndian.AppendUint32(end, uint32(start))          //nolint:gosec // checked above
+	end = binary.LittleEndian.AppendUint32(end, uint32(size))           //nolint:gosec // checked by write
+	end = binary.LittleEndian.AppendUint32(end, uint32(start))          //nolint:gosec // checked by write
 	end = binary.LittleEndian.AppendUint16(end, 0)                      // comment length
-	return z.write(end)
+	return z.writeUnchecked(end)                                        // the limit is on what it points at
 }
 
 // zipNameFlags is the language encoding flag (bit 11) for a name that is not
@@ -551,7 +670,7 @@ func localHeader(name string, dosTime, dosDate uint16, crc, size uint32) []byte 
 	if crc == 0 && size == 0 {
 		flags |= zipFlagDescriptor
 	}
-	out := make([]byte, 0, 30+len(name))
+	out := make([]byte, 0, localHeaderBytes+len(name))
 	out = binary.LittleEndian.AppendUint32(out, sigLocalHeader)
 	out = binary.LittleEndian.AppendUint16(out, zipVersion)
 	out = binary.LittleEndian.AppendUint16(out, flags)
@@ -571,7 +690,7 @@ func (e zipEntry) centralHeader() []byte {
 	if e.descriptor {
 		flags |= zipFlagDescriptor
 	}
-	out := make([]byte, 0, 46+len(e.name))
+	out := make([]byte, 0, centralHeaderBytes+len(e.name))
 	out = binary.LittleEndian.AppendUint32(out, sigCentralHeader)
 	out = binary.LittleEndian.AppendUint16(out, zipVersion) // version made by
 	out = binary.LittleEndian.AppendUint16(out, zipVersion) // version needed

@@ -908,3 +908,33 @@ sql:
             go_type: time.Time
           - db_type: jsonb
             go_type: encoding/json.RawMessage
+  - engine: postgresql
+    schema:
+      - internal/migrations/sql/schema-swift.sql
+      - internal/migrations/sql/00016_river.sql
+      - internal/migrations/sql/00017_drive_backup.sql
+    queries: internal/modules/backup/queries.sql
+    gen:
+      go:
+        package: db
+        out: internal/modules/backup/db
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+        omit_unused_structs: true
+        overrides:
+          - db_type: uuid
+            go_type: github.com/google/uuid.UUID
+          - db_type: pg_catalog.timestamptz
+            go_type: time.Time
+          - db_type: pg_catalog.timestamptz
+            nullable: true
+            go_type:
+              type: time.Time
+              pointer: true
+          - db_type: timestamptz
+            go_type: time.Time
+          - db_type: timestamptz
+            nullable: true
+            go_type:
+              type: time.Time
+              pointer: true

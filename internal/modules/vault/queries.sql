@@ -75,3 +75,10 @@ LEFT JOIN agent_room_members mem ON mem.id = m.member_id
 WHERE m.room_id = $1 AND m.author_kind IN ('human', 'agent')
 ORDER BY m.created_at ASC NULLS FIRST, m.id ASC
 OFFSET $2 LIMIT $3;
+
+-- name: HasExportableFiles :one
+-- Whether the table lists any file an export would take, by the rules of
+-- enumerateRawFiles: nothing hidden, no soft-deleted file, not the root SOUL.md.
+SELECT EXISTS (
+    SELECT 1 FROM vault_files
+    WHERE tenant_id = $1 AND path <> 'SOUL.md' AND NOT starts_with(path, '_deleted_') AND path !~ '(^|/)[.]');

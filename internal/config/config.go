@@ -377,6 +377,10 @@ type Config struct {
 	GitHubSyncMaxFiles    int    `env:"GITHUB_SYNC_MAX_FILES" envDefault:"5000"`
 	GitHubAPIBaseURL      string `env:"GITHUB_API_BASE_URL" envDefault:"https://api.github.com"`
 	GitHubGitBaseURL      string `env:"GITHUB_GIT_BASE_URL" envDefault:"https://github.com"`
+	// DriveBackupEnabled is Go only: backup to the user's Google Drive, dark by
+	// default. Read with strings.EqualFold(v, "true"). No River client
+	// (internal/riverx) may start while it is off.
+	DriveBackupEnabled string `env:"DRIVE_BACKUP_ENABLED" envDefault:"false"`
 	// VaultPropertiesEnabled indexes Markdown frontmatter into
 	// vault_files.properties and turns on the properties API (backlog E8.2).
 	VaultPropertiesEnabled string `env:"VAULT_PROPERTIES_ENABLED" envDefault:"false"`

@@ -43,6 +43,8 @@ var keys = auth.NewKeyset(auth.Key{Kid: "t", Secret: []byte("test-secret-test-se
 const (
 	scopeCalendar = "https://www.googleapis.com/auth/calendar.events openid email"
 	scopeGmail    = "https://www.googleapis.com/auth/gmail.readonly openid email"
+	scopeDrive    = "https://www.googleapis.com/auth/drive.file openid email"
+	scopeAll3     = "openid https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.file email"
 	scopeBoth     = "openid https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/gmail.readonly email"
 )
 
@@ -125,6 +127,7 @@ type env struct {
 	pool   *pgxpool.Pool
 	box    *secretbox.Box
 	google *stubGoogle
+	g      *calendar.Google
 }
 
 func startDB(t *testing.T) *pgxpool.Pool {
@@ -175,7 +178,7 @@ func newEnv(t *testing.T, pool *pgxpool.Pool, o opts) env {
 			mail.New(g, o.analytics),
 		},
 	})
-	return env{t: t, e: e, pool: pool, box: box, google: stub}
+	return env{t: t, e: e, pool: pool, box: box, google: stub, g: g}
 }
 
 type resp struct {
@@ -344,6 +347,11 @@ func TestAgainstPostgres(t *testing.T) {
 		{"GmailDisconnectKeepsCalendar", testGmailKeepsCalendar},
 		{"CalendarDisconnectKeepsGmailThenGmailDeletes", testCalendarKeepsGmail},
 		{"GmailConnectRemembersItsPurpose", testGmailPurpose},
+		{"drive connect lands on the drive app callback", testDriveCallback},
+		{"drive status reads the shared grant", testDriveStatus},
+		{"disconnecting drive keeps calendar and gmail", testDriveDisconnectKeepsOthers},
+		{"disconnecting drive alone revokes", testDriveDisconnectAloneRevokes},
+		{"disconnecting gmail or calendar keeps drive", testGmailCalendarKeepDrive},
 	} {
 		t.Run(tc.name, func(t *testing.T) { tc.run(t, newEnv(t, pool, opts{})) })
 	}
@@ -1053,6 +1061,91 @@ func testGmailPurpose(t *testing.T, v env) {
 	state = v.connect(w, "/v1/mail/gmail/connect").Query().Get("state")
 	require.Equal(t, "luminavault://oauth/google-gmail?status=ok", v.callback(url.Values{"state": {state}, "code": {"c"}}))
 	require.Zero(t, listed.Load())
+}
+
+// MARK: Drive, the third half of the grant
+
+func testDriveCallback(t *testing.T, v env) {
+	u := v.user("trial")
+	v.google.set(func(s *stubGoogle) {
+		s.token = func(url.Values) (int, string) {
+			return http.StatusOK, `{"access_token":"a","refresh_token":"r","scope":"` + scopeDrive + `"}`
+		}
+	})
+	authorize, err := url.Parse(func() string {
+		s, err := v.g.Start(context.Background(), u, nil, calendar.PurposeDrive)
+		require.NoError(t, err)
+		return s
+	}())
+	require.NoError(t, err)
+	require.Equal(t, scopeDrive, authorize.Query().Get("scope"))
+	loc := v.callback(url.Values{"state": {authorize.Query().Get("state")}, "code": {"c"}})
+	require.True(t, strings.HasPrefix(loc, "luminavault://oauth/google-drive"), loc)
+}
+
+func testDriveStatus(t *testing.T, v env) {
+	status := func(u uuid.UUID) calendar.DriveStatus {
+		s, err := v.g.DriveStatus(context.Background(), u)
+		require.NoError(t, err)
+		return s
+	}
+	u := v.user("trial")
+	v.account(u, "https://www.googleapis.com/auth/calendar.events drive.file-not "+scopeDrive, "connected", "r", "a", time.Now().Add(time.Hour))
+	s := status(u)
+	require.True(t, s.Connected)
+	require.False(t, s.NeedsReauth)
+	require.NotNil(t, s.AccountEmail)
+	require.Equal(t, "me@gmail.test", *s.AccountEmail)
+
+	v.exec(`UPDATE calendar_accounts SET status = 'needs_reauth' WHERE tenant_id = $1`, u)
+	s = status(u)
+	require.False(t, s.Connected)
+	require.True(t, s.NeedsReauth)
+
+	w := v.user("trial")
+	v.account(w, scopeCalendar, "connected", "r", "a", time.Now().Add(time.Hour))
+	require.Equal(t, calendar.DriveStatus{}, status(w))
+	require.Equal(t, calendar.DriveStatus{}, status(v.user("trial")), "no grant at all")
+}
+
+func testDriveDisconnectKeepsOthers(t *testing.T, v env) {
+	u := v.user("trial")
+	v.account(u, scopeAll3, "connected", "r", "a", time.Now().Add(time.Hour))
+	require.NoError(t, v.g.DisconnectDrive(context.Background(), u))
+	a, ok := v.readAccount(u)
+	require.True(t, ok)
+	require.NotContains(t, a.scope, "drive.file")
+	require.Contains(t, a.scope, "calendar.events")
+	require.Contains(t, a.scope, "gmail.readonly")
+	require.Empty(t, v.google.revoked)
+}
+
+func testDriveDisconnectAloneRevokes(t *testing.T, v env) {
+	u := v.user("trial")
+	v.account(u, scopeDrive, "connected", "rt", "at", time.Now().Add(time.Hour))
+	require.NoError(t, v.g.DisconnectDrive(context.Background(), u))
+	require.Equal(t, []string{"at"}, v.google.revoked)
+	_, ok := v.readAccount(u)
+	require.False(t, ok)
+}
+
+func testGmailCalendarKeepDrive(t *testing.T, v env) {
+	g := v.user("trial")
+	v.account(g, "openid https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.file email", "connected", "r", "a", time.Now().Add(time.Hour))
+	require.NoError(t, v.g.DisconnectGmail(context.Background(), g))
+	a, ok := v.readAccount(g)
+	require.True(t, ok)
+	require.Contains(t, a.scope, "drive.file")
+	require.NotContains(t, a.scope, "gmail.readonly")
+
+	c := v.user("trial")
+	v.account(c, "openid https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/drive.file email", "connected", "r", "a", time.Now().Add(time.Hour))
+	require.NoError(t, v.g.Disconnect(context.Background(), c))
+	a, ok = v.readAccount(c)
+	require.True(t, ok)
+	require.Contains(t, a.scope, "drive.file")
+	require.NotContains(t, a.scope, "calendar.events")
+	require.Empty(t, v.google.revoked)
 }
 
 // MARK: wiring
