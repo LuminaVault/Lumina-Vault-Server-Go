@@ -37,15 +37,15 @@ func newClient(t *testing.T, h http.Handler) (*Client, *int32) {
 
 func TestEnsureFolderKeepsAnExistingOne(t *testing.T) {
 	c, _ := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/drive/files/abc" || r.URL.Query().Get("fields") != "id,trashed" {
+		if r.Method != http.MethodGet || r.URL.Path != "/drive/files/abc" || r.URL.Query().Get("fields") != "id,trashed,appProperties" {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL)
 		}
 		if r.Header.Get("Authorization") != "Bearer tok1" {
 			t.Errorf("auth header %q", r.Header.Get("Authorization"))
 		}
-		_, _ = io.WriteString(w, `{"id":"abc","trashed":false}`)
+		_, _ = io.WriteString(w, `{"id":"abc","trashed":false,"appProperties":{"owner":"me"}}`)
 	}))
-	got, err := c.EnsureFolder(context.Background(), "abc", "Lumina Backups")
+	got, err := c.EnsureFolder(context.Background(), "abc", "Lumina Backups", mine)
 	if err != nil || got != "abc" {
 		t.Fatalf("got %q, %v", got, err)
 	}
@@ -74,20 +74,32 @@ func TestEnsureFolderRecreatesADeletedOne(t *testing.T) {
 				}
 				_, _ = io.WriteString(w, `{"id":"new"}`)
 			}))
-			got, err := c.EnsureFolder(context.Background(), "old", "Lumina Backups")
+			got, err := c.EnsureFolder(context.Background(), "old", "Lumina Backups", mine)
 			if err != nil || got != "new" {
 				t.Fatalf("got %q, %v", got, err)
 			}
-			if !strings.Contains(body, `"application/vnd.google-apps.folder"`) || !strings.Contains(body, `"Lumina Backups"`) {
+			if !strings.Contains(body, `"application/vnd.google-apps.folder"`) || !strings.Contains(body, `"Lumina Backups"`) ||
+				!strings.Contains(body, `"appProperties":{"owner":"me"}`) {
 				t.Errorf("create body %s", body)
 			}
 		})
 	}
 }
 
+var mine = Tag{Key: "owner", Value: "me"}
+
 type folder struct {
 	id, name string
+	owner    string // the value of the tag, "" for none
 	trashed  bool
+}
+
+func (f folder) json() string {
+	props := ""
+	if f.owner != "" {
+		props = fmt.Sprintf(`,"appProperties":{"owner":%q}`, f.owner)
+	}
+	return fmt.Sprintf(`{"id":%q,"name":%q,"trashed":%t%s}`, f.id, f.name, f.trashed, props)
 }
 
 // folderDrive answers like Drive for folders, listed newest first. lookup is
@@ -101,14 +113,14 @@ func folderDrive(t *testing.T, folders []folder, lookup int) (c *Client, created
 		case r.Method == http.MethodGet && one:
 			for _, f := range folders {
 				if f.id == id {
-					_, _ = fmt.Fprintf(w, `{"id":%q,"trashed":%t}`, f.id, f.trashed)
+					_, _ = io.WriteString(w, f.json())
 					return
 				}
 			}
 			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodGet:
 			q := r.URL.Query()
-			if q.Get("orderBy") != "createdTime desc" || q.Get("fields") != "files(id,name)" ||
+			if q.Get("orderBy") != "createdTime desc" || q.Get("fields") != "files(id,name,appProperties)" ||
 				!strings.Contains(q.Get("q"), "mimeType='application/vnd.google-apps.folder'") {
 				t.Errorf("query %v", q)
 			}
@@ -120,7 +132,7 @@ func folderDrive(t *testing.T, folders []folder, lookup int) (c *Client, created
 			var out []string
 			for _, f := range folders {
 				if !f.trashed || !strings.Contains(q.Get("q"), "trashed=false") {
-					out = append(out, fmt.Sprintf(`{"id":%q,"name":%q}`, f.id, f.name))
+					out = append(out, f.json())
 				}
 			}
 			_, _ = io.WriteString(w, `{"files":[`+strings.Join(out, ",")+`]}`)
@@ -136,8 +148,9 @@ func folderDrive(t *testing.T, folders []folder, lookup int) (c *Client, created
 
 func TestEnsureFolderLooksForAnEarlierOne(t *testing.T) {
 	const name = "Lumina Backups"
-	newest, older := folder{id: "newest", name: name}, folder{id: "older", name: name}
-	trashed, otherCase := folder{id: "bin", name: name, trashed: true}, folder{id: "case", name: "lumina backups"}
+	newest, older := folder{id: "newest", name: name, owner: "me"}, folder{id: "older", name: name, owner: "me"}
+	trashed, otherCase := folder{id: "bin", name: name, owner: "me", trashed: true}, folder{id: "case", name: "lumina backups", owner: "me"}
+	theirs, untagged := folder{id: "theirs", name: name, owner: "them"}, folder{id: "plain", name: name}
 	for _, c := range []struct {
 		name, stored string
 		folders      []folder
@@ -151,10 +164,14 @@ func TestEnsureFolderLooksForAnEarlierOne(t *testing.T) {
 		{"a trashed one is not reused", "", []folder{trashed}, "new", 1},
 		{"the name is exact", "", []folder{otherCase, older}, "older", 0},
 		{"none", "", nil, "new", 1},
+		{"another's or untagged is passed over", "", []folder{theirs, untagged, older}, "older", 0},
+		{"only another's and untagged", "", []folder{theirs, untagged}, "new", 1},
+		{"the stored one is another's", "theirs", []folder{theirs, older}, "older", 0},
+		{"the stored one is untagged", "plain", []folder{untagged}, "new", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			client, created := folderDrive(t, c.folders, http.StatusOK)
-			got, err := client.EnsureFolder(context.Background(), c.stored, name)
+			got, err := client.EnsureFolder(context.Background(), c.stored, name, mine)
 			if err != nil || got != c.want {
 				t.Fatalf("got %q, %v, want %q", got, err, c.want)
 			}
@@ -168,7 +185,7 @@ func TestEnsureFolderLooksForAnEarlierOne(t *testing.T) {
 func TestEnsureFolderFailedLookupCreatesNothing(t *testing.T) {
 	for _, code := range []int{http.StatusNotFound, http.StatusInternalServerError} {
 		c, created := folderDrive(t, nil, code)
-		_, err := c.EnsureFolder(context.Background(), "", "Lumina Backups")
+		_, err := c.EnsureFolder(context.Background(), "", "Lumina Backups", mine)
 		if err == nil || !strings.Contains(err.Error(), "find folder") || strings.Contains(err.Error(), "SECRET") {
 			t.Errorf("%d: err=%v", code, err)
 		}
@@ -186,10 +203,10 @@ func TestQueriesEscapeTheirValues(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, `{"id":"new","files":[]}`)
 	}))
-	if _, err := c.EnsureFolder(context.Background(), "", `a\'b`); err != nil {
+	if _, err := c.EnsureFolder(context.Background(), "", `a\'b`, Tag{Key: "k'", Value: `v\`}); err != nil {
 		t.Fatal(err)
 	}
-	if want := `name='a\\\'b' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'me' in owners`; got != want {
+	if want := `name='a\\\'b' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'me' in owners and appProperties has { key='k\'' and value='v\\' }`; got != want {
 		t.Errorf("folder query %s, want %s", got, want)
 	}
 	if _, err := c.ListZips(context.Background(), `f\'x`); err != nil {

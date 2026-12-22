@@ -84,6 +84,15 @@ type File struct {
 	CreatedTime time.Time
 }
 
+// Tag is an entry of a file's appProperties, which only this app's OAuth client
+// can see.
+type Tag struct{ Key, Value string }
+
+func (t Tag) in(props map[string]string) bool {
+	v, ok := props[t.Key]
+	return ok && v == t.Value
+}
+
 func (c *Client) base() string {
 	if c.Base == "" {
 		return defaultBase
@@ -205,32 +214,33 @@ func (c *Client) jsonCall(ctx context.Context, op, method, u string, body []byte
 // queryEscaper escapes a value inside single quotes in a files.list query.
 var queryEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
 
-// EnsureFolder returns folderID if it still exists and is not trashed. If not,
-// it returns the newest folder called name that the app can see, and creates
-// one only when there is none. A lookup that fails is an error: a second folder
-// would leave the zips in the first behind.
-func (c *Client) EnsureFolder(ctx context.Context, folderID, name string) (string, error) {
+// EnsureFolder returns folderID if it still exists, is not trashed and has tag.
+// If not, it returns the newest folder called name with tag, and creates one only
+// when there is none. A folder without tag is never used: it is someone else's.
+// A lookup that fails is an error: a second folder would leave the zips in the
+// first behind.
+func (c *Client) EnsureFolder(ctx context.Context, folderID, name string, tag Tag) (string, error) {
 	if folderID != "" {
 		var f struct {
-			ID      string `json:"id"`
-			Trashed bool   `json:"trashed"`
+			Trashed       bool              `json:"trashed"`
+			AppProperties map[string]string `json:"appProperties"`
 		}
-		u := c.base() + "/files/" + url.PathEscape(folderID) + "?fields=id,trashed"
+		u := c.base() + "/files/" + url.PathEscape(folderID) + "?fields=id,trashed,appProperties"
 		err := c.jsonCall(ctx, "get folder", http.MethodGet, u, nil, &f)
 		switch {
-		case err == nil && !f.Trashed:
+		case err == nil && !f.Trashed && tag.in(f.AppProperties):
 			return folderID, nil
 		case err == nil, errors.Is(err, ErrNotFound):
-			// gone; look for another
+			// gone, or not ours; look for another
 		default:
 			return "", err
 		}
 	}
-	found, err := c.findFolder(ctx, name)
+	found, err := c.findFolder(ctx, name, tag)
 	if err != nil || found != "" {
 		return found, err
 	}
-	body, err := json.Marshal(map[string]string{"name": name, "mimeType": folderMime})
+	body, err := json.Marshal(map[string]any{"name": name, "mimeType": folderMime, "appProperties": map[string]string{tag.Key: tag.Value}})
 	if err != nil {
 		return "", err
 	}
@@ -246,25 +256,28 @@ func (c *Client) EnsureFolder(ctx context.Context, folderID, name string) (strin
 	return created.ID, nil
 }
 
-// findFolder returns the id of the user's newest untrashed folder called name,
-// or "". It passes over folders others own, which could show them the zips.
-func (c *Client) findFolder(ctx context.Context, name string) (string, error) {
+// findFolder returns the id of the user's newest untrashed folder called name
+// with tag, or "". It passes over folders others own, which could show them the zips.
+func (c *Client) findFolder(ctx context.Context, name string, tag Tag) (string, error) {
 	q := url.Values{}
-	q.Set("q", fmt.Sprintf("name='%s' and mimeType='%s' and trashed=false and 'me' in owners", queryEscaper.Replace(name), folderMime))
+	q.Set("q", fmt.Sprintf("name='%s' and mimeType='%s' and trashed=false and 'me' in owners and appProperties has { key='%s' and value='%s' }",
+		queryEscaper.Replace(name), folderMime, queryEscaper.Replace(tag.Key), queryEscaper.Replace(tag.Value)))
 	q.Set("orderBy", "createdTime desc")
-	q.Set("fields", "files(id,name)")
+	q.Set("fields", "files(id,name,appProperties)")
 	q.Set("pageSize", "100")
 	var out struct {
 		Files []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID            string            `json:"id"`
+			Name          string            `json:"name"`
+			AppProperties map[string]string `json:"appProperties"`
 		} `json:"files"`
 	}
 	if err := c.jsonCall(ctx, "find folder", http.MethodGet, c.base()+"/files?"+q.Encode(), nil, &out); err != nil {
 		return "", err
 	}
 	for _, f := range out.Files {
-		if f.Name == name { // the query may not tell letter case apart
+		// The query may not tell letter case apart.
+		if f.Name == name && tag.in(f.AppProperties) {
 			return f.ID, nil
 		}
 	}

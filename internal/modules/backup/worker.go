@@ -25,6 +25,9 @@ import (
 
 const (
 	folderName = "Lumina Backups"
+	// folderTag marks a folder with its Lumina user. Several can use one Google
+	// account, and each may prune only its own copies.
+	folderTag = "luminaUser"
 	// fileLayout is a time layout: the file is named for its UTC date.
 	fileLayout = "lumina-2006-01-02.zip"
 
@@ -92,7 +95,7 @@ type TokenFunc = func(context.Context) (string, error)
 
 // Drive is one user's Drive. *gdrive.Client is the real one.
 type Drive interface {
-	EnsureFolder(ctx context.Context, folderID, name string) (string, error)
+	EnsureFolder(ctx context.Context, folderID, name string, tag gdrive.Tag) (string, error)
 	UploadZip(ctx context.Context, folderID, name string, r io.Reader) (id string, size int64, err error)
 	ListZips(ctx context.Context, folderID string) ([]gdrive.File, error)
 	Delete(ctx context.Context, fileID string) error
@@ -228,7 +231,7 @@ func (w *Worker) backUp(ctx context.Context, drive Drive, tenant uuid.UUID, oldF
 	if oldFolder != nil {
 		folder = *oldFolder
 	}
-	folder, err = drive.EnsureFolder(ctx, folder, folderName)
+	folder, err = drive.EnsureFolder(ctx, folder, folderName, gdrive.Tag{Key: folderTag, Value: tenant.String()})
 	if err != nil {
 		return "", "", 0, &stepError{"folder check", err}
 	}

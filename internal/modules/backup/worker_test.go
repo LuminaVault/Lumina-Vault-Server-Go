@@ -53,7 +53,8 @@ type stubGoogle struct {
 	srv *httptest.Server
 
 	mu          sync.Mutex
-	folders     []string    // ids, oldest first, all called "Lumina Backups"
+	folders     []string // ids, oldest first, all called "Lumina Backups"
+	folderTags  map[string]map[string]string
 	files       []driveFile // oldest first
 	uploads     []driveFile // started; number n is at /session/n
 	nextID      int
@@ -69,7 +70,7 @@ type stubGoogle struct {
 
 func newStub(t *testing.T) *stubGoogle {
 	t.Helper()
-	s := &stubGoogle{tokenStatus: http.StatusOK, tokenBody: `{"access_token":"at-fresh","expires_in":3600}`}
+	s := &stubGoogle{folderTags: map[string]map[string]string{}, tokenStatus: http.StatusOK, tokenBody: `{"access_token":"at-fresh","expires_in":3600}`}
 	s.srv = httptest.NewServer(s)
 	t.Cleanup(s.srv.Close)
 	return s
@@ -101,7 +102,7 @@ func (s *stubGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"id":%q,"trashed":false}`, id)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "trashed": false, "appProperties": s.folderTags[id]})
 	case r.Method == http.MethodDelete && isFile:
 		s.files = slices.DeleteFunc(s.files, func(f driveFile) bool { return f.id == id })
 		w.WriteHeader(http.StatusNoContent)
@@ -118,12 +119,21 @@ func (s *stubGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
 	case r.Method == http.MethodPost && r.URL.Path == "/drive/files":
 		s.nextID++
-		s.folders = append(s.folders, "folder-"+strconv.Itoa(s.nextID))
-		_, _ = fmt.Fprintf(w, `{"id":%q}`, s.folders[len(s.folders)-1])
+		var meta struct {
+			AppProperties map[string]string `json:"appProperties"`
+		}
+		_ = json.Unmarshal(body, &meta)
+		folder := "folder-" + strconv.Itoa(s.nextID)
+		s.folders = append(s.folders, folder)
+		s.folderTags[folder] = meta.AppProperties
+		_, _ = fmt.Fprintf(w, `{"id":%q}`, folder)
 	case r.Method == http.MethodGet && r.URL.Path == "/drive/files" && isFolderLookup(r):
-		out := []map[string]string{}
+		out := []map[string]any{}
 		for _, id := range slices.Backward(s.folders) {
-			out = append(out, map[string]string{"id": id, "name": "Lumina Backups"})
+			tag := "key='luminaUser' and value='" + s.folderTags[id]["luminaUser"] + "'"
+			if q := r.URL.Query().Get("q"); strings.Contains(q, tag) || !strings.Contains(q, "appProperties") {
+				out = append(out, map[string]any{"id": id, "name": "Lumina Backups", "appProperties": s.folderTags[id]})
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"files": out})
 	case r.Method == http.MethodGet && r.URL.Path == "/drive/files":
@@ -305,6 +315,7 @@ func TestWorker(t *testing.T) {
 		{"a failed retention leaves the run ok", testRetentionFails},
 		{"a deleted folder is recreated", testFolderRecreated},
 		{"a reconnect goes on in the same folder", testFolderAfterReconnect},
+		{"two users of one Google account keep to their own folders", testTwoUsersOneDrive},
 		{"a failed folder lookup makes no folder", testFolderLookupFails},
 		{"a rejected refresh is needs_reauth and not retried", testRefreshRejected},
 		{"a Drive 401 is needs_reauth", testDriveUnauthorized},
@@ -465,6 +476,62 @@ func testFolderAfterReconnect(t *testing.T, v workerEnv) {
 		ids = append(ids, f.id)
 	}
 	require.Equal(t, []string{"file-3", "file-4", "file-5"}, ids, "the oldest, file-2, is gone")
+}
+
+func testTwoUsersOneDrive(t *testing.T, v workerEnv) {
+	users := []uuid.UUID{v.connected(), v.connected()}
+	copies := func(u uuid.UUID) (ids []string) {
+		for _, f := range v.stub.stored() {
+			if f.folder == *v.row(u).FolderID {
+				ids = append(ids, f.id)
+			}
+		}
+		return ids
+	}
+	for run := range 4 {
+		for i, u := range users {
+			other := users[1-i]
+			var before []string
+			if run > 0 || i > 0 {
+				before = copies(other)
+			}
+			require.NoError(t, v.manual(u))
+			if before != nil {
+				require.Equal(t, before, copies(other), "run %d of user %d", run, i)
+			}
+		}
+	}
+	a, b := *v.row(users[0]).FolderID, *v.row(users[1]).FolderID
+	require.NotEqual(t, a, b)
+	v.stub.set(func(s *stubGoogle) {
+		require.ElementsMatch(t, []string{a, b}, s.folders)
+		require.Equal(t, map[string]string{"luminaUser": users[0].String()}, s.folderTags[a])
+	})
+	require.Len(t, copies(users[0]), 3)
+	require.Len(t, copies(users[1]), 3)
+	require.Len(t, v.stub.stored(), 6)
+
+	// What one user's failed upload left is not the other's to delete.
+	v.stub.set(func(s *stubGoogle) {
+		s.files = append(s.files, driveFile{id: "left", name: "lumina-2026-01-01.zip.partial", folder: b})
+	})
+	require.NoError(t, v.manual(users[0]))
+	require.Contains(t, copies(users[1]), "left")
+
+	// The newer folder is the other user's: a reconnect still finds the older.
+	theirs := copies(users[1])
+	require.Equal(t, http.StatusNoContent, v.do(users[0], http.MethodDelete, path, "").code)
+	v.account(users[0], scopeDrive, "connected")
+	require.NoError(t, v.manual(users[0]))
+	require.Equal(t, a, *v.row(users[0]).FolderID)
+	require.Len(t, copies(users[0]), 3)
+	require.Equal(t, theirs, copies(users[1]))
+
+	// A stored id that is the other user's folder is not used either.
+	v.exec(`UPDATE drive_backup_settings SET folder_id = $2 WHERE tenant_id = $1`, users[0], b)
+	require.NoError(t, v.manual(users[0]))
+	require.Equal(t, a, *v.row(users[0]).FolderID)
+	require.Equal(t, theirs, copies(users[1]))
 }
 
 func testFolderLookupFails(t *testing.T, v workerEnv) {
