@@ -36,6 +36,8 @@ func TestAgainstPostgres(t *testing.T) {
 		"NaturalQuestionsFindNotes":        testNaturalQuestions,
 		"NaturalQuestionInASmallVault":     testNaturalQuestionSmallVault,
 		"AskingWordsDoNotOutvoteTheName":   testAskingWords,
+		"AskingWordCanBeTheSubject":        testAskingWordAsSubject,
+		"CommonTopicSurvivesARareWord":     testCommonTopicSurvivesARareWord,
 		"AnyWordSearchCountsOneHit":        testAnyWordHitCount,
 		"AnyWordSearchRanksAndFilters":     testAnyWordSearch,
 		"ListPaginatedDefaults":            testListDefaults,
@@ -339,7 +341,9 @@ func testNaturalQuestionSmallVault(t *testing.T, pool *pgxpool.Pool) {
 	for _, h := range hits {
 		ids = append(ids, h.ID)
 	}
-	assert.Equal(t, []uuid.UUID{note.ID}, ids, "a note that shares only the asking words stays out")
+	require.NotEmpty(t, ids)
+	assert.Equal(t, note.ID, ids[0], "asking words rank below the name")
+	assert.LessOrEqual(t, len(ids), 2, "a note that shares no word stays out")
 }
 
 // Asking words are not what the question is about, so they do not outvote the name.
@@ -365,6 +369,51 @@ func testAskingWords(t *testing.T, pool *pgxpool.Pool) {
 		ids = append(ids, h.ID)
 	}
 	assert.Contains(t, ids, note.ID)
+}
+
+// A word people ask with can also be what a note is about.
+func testAskingWordAsSubject(t *testing.T, pool *pgxpool.Pool) {
+	tenant := newTenant(t, pool)
+	r := New(pool, nil)
+	lot := create(t, r, CreateParams{Tenant: tenant, Content: "Parking lot B, level 3."})
+	letter := create(t, r, CreateParams{Tenant: tenant, Content: "Thank-you letter draft for grandma."})
+	reminders := create(t, r, CreateParams{Tenant: tenant, Content: "Reminders for Monday: call the dentist."})
+	create(t, r, CreateParams{Tenant: tenant, Content: "Week plan: gym, groceries."})
+	create(t, r, CreateParams{Tenant: tenant, Content: "Lunch at noon."})
+	for query, want := range map[string]uuid.UUID{
+		"which lot did I use":                 lot.ID,
+		"did I write a thank you yet":         letter.ID,
+		"what are my reminders this week?":    reminders.ID,
+		"show me the reminders from my inbox": reminders.ID,
+	} {
+		hits, err := r.SearchDocuments(context.Background(), tenant, query, nil, 5, SearchOptions{SkipHitCount: true})
+		require.NoError(t, err, query)
+		ids := []uuid.UUID{}
+		for _, h := range hits {
+			ids = append(ids, h.ID)
+		}
+		assert.Contains(t, ids, want, query)
+	}
+}
+
+// A word that only one unrelated note holds must not hide the topic many notes share.
+func testCommonTopicSurvivesARareWord(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	r := New(pool, nil)
+	_, err := pool.Exec(ctx, `INSERT INTO memories (id, tenant_id, content, created_at, updated_at)
+		SELECT gen_random_uuid(), $1, CASE WHEN g <= 70 THEN 'Marcus reviewed the budget, part ' || g ELSE 'Errand ' || g END, NOW(), NOW()
+		FROM generate_series(1, 2000) g`, tenant)
+	require.NoError(t, err)
+	create(t, r, CreateParams{Tenant: tenant, Content: "Lisbon has steep streets."})
+
+	hits, err := r.SearchDocuments(ctx, tenant, "what did Marcus decide about the budget in Lisbon", nil, 5, SearchOptions{SkipHitCount: true})
+	require.NoError(t, err)
+	found := false
+	for _, h := range hits {
+		found = found || strings.HasPrefix(h.Content, "Marcus")
+	}
+	assert.True(t, found, "the notes about Marcus and the budget are among the hits")
 }
 
 // One search counts one hit, whichever step found it.

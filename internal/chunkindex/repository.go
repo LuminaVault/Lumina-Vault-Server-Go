@@ -211,7 +211,7 @@ func (r *ChunkRepository) hybridSearch(ctx context.Context, tenant uuid.UUID, qu
 const anyWordSQL = `
 		WITH ` + memorystore.AnyWordTermsCTE + `,
 		matches AS (
-			SELECT c.chunk_id AS id, m.origin_kind, count(*) OVER (PARTITION BY t.query::text) AS holders
+			SELECT c.chunk_id AS id, m.origin_kind, t.share, count(*) OVER (PARTITION BY t.query::text) AS holders
 			FROM terms t
 			JOIN memory_chunks c ON c.content_tsv @@ t.query
 			JOIN memories m ON m.id = c.memory_id

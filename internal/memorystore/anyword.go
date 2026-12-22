@@ -12,19 +12,21 @@ import (
 // AnyWordTermsCTE is the head of an any-word search: $1 is the user's text, and terms
 // has one tsquery per distinct word, filler words dropped and the rest stemmed as the
 // content_tsv columns are. The words people ask with ("remind me what my note says")
-// are dropped too: they are not what the question is about, and in a vault of a few
-// notes they are as rare as the name that is. A term is a quoted lexeme, so the cast
-// cannot raise on user input. A pasted page counts for its first 32 words.
+// count half: they are seldom what the question is about, and in a vault of a few
+// notes they are as rare as the name that is. They still count, because a note can be
+// about reminders. A term is a quoted lexeme, so the cast cannot raise on user input.
+// A pasted page counts for its first 32 words.
 const AnyWordTermsCTE = `terms AS MATERIALIZED (
-			SELECT ('''' || replace(replace(lexeme, '\', '\\'), '''', '''''') || '''')::tsquery AS query
+			SELECT ('''' || replace(replace(lexeme, '\', '\\'), '''', '''''') || '''')::tsquery AS query,
+			       CASE WHEN lexeme = ANY ('{pleas,thank,remind,rememb,say,said,tell,told,show,find,note,know,want,lot}'::text[]) THEN 0.5 ELSE 1 END AS share
 			FROM unnest(to_tsvector('english', $1::text))
-			WHERE lexeme <> ALL ('{pleas,thank,remind,rememb,say,said,tell,told,show,find,note,know,want,lot}'::text[])
 			ORDER BY positions[1]
 			LIMIT 32
 		)`
 
-// AnyWordRankCTEs score the rows of a matches CTE (id, origin_kind, holders), where
-// holders is how many rows hold the matched word and total.rows is how many there are.
+// AnyWordRankCTEs score the rows of a matches CTE (id, origin_kind, share, holders),
+// where share is the matched word's, holders is how many rows hold it and total.rows is
+// how many there are.
 // A word weighs by how rare it is, cubed, so that six common words do not outweigh the
 // one name that only the right note holds. Each row carries its rarest word's weight
 // beside the best one among the user's own rows: comparing single words, not sums,
@@ -34,7 +36,7 @@ const AnyWordTermsCTE = `terms AS MATERIALIZED (
 // plan Postgres caches after five runs counted the table again for every match.
 const AnyWordRankCTEs = `weighed AS (
 			SELECT id, origin_kind IN ('chat', 'query') AS is_output,
-			       ln(1 + (SELECT t.rows FROM total t) / holders) AS weight
+			       share * ln(1 + (SELECT t.rows FROM total t) / holders) AS weight
 			FROM matches
 		),
 		scored AS (
@@ -49,8 +51,9 @@ const AnyWordRankCTEs = `weighed AS (
 		)`
 
 // AnyWordMinShare is how rare a hit's rarest word must be, as a part of the rarest one
-// matched. It drops the notes that share only common words with the question.
-const AnyWordMinShare = 0.5
+// matched. It drops the notes that share only common words with the question, and stays
+// below the half that an asking word counts for.
+const AnyWordMinShare = 0.4
 
 var (
 	excludedWord = regexp.MustCompile(`(^|\s)-\pL`)
@@ -107,7 +110,7 @@ func (r *Repository) AnyWordSearch(ctx context.Context, tenant uuid.UUID, query 
 	rows, err := r.pool.Query(ctx, `
 		WITH `+AnyWordTermsCTE+`,
 		matches AS (
-			SELECT m.id, m.origin_kind, count(*) OVER (PARTITION BY t.query::text) AS holders
+			SELECT m.id, m.origin_kind, t.share, count(*) OVER (PARTITION BY t.query::text) AS holders
 			FROM terms t
 			JOIN memories m ON m.content_tsv @@ t.query
 			WHERE m.tenant_id = $2
