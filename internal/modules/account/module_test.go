@@ -343,10 +343,11 @@ func TestDeleteSoftRenamesFolders(t *testing.T) {
 		require.Equal(t, account.DirectoryName(acctDel, time.Unix(ts, 0)), names[0].Name())
 		require.True(t, ts >= before && ts <= after)
 	}
-	_, err := os.Stat(filepath.Join(v.hermes, "profiles", account.DirectoryName(acctDel, time.Unix(before, 0)), "SOUL.md"))
-	if err != nil { // the second may have ticked
-		_, err = os.Stat(filepath.Join(v.hermes, "profiles", account.DirectoryName(acctDel, time.Unix(after, 0)), "SOUL.md"))
-	}
+	// What was in the folder moved with it. The name is read back: a slow request
+	// can take its stamp in any second between before and after.
+	names, err := os.ReadDir(filepath.Dir(live))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(filepath.Dir(live), names[0].Name(), "SOUL.md"))
 	require.NoError(t, err)
 }
 
@@ -357,8 +358,9 @@ func TestRenameFailureDoesNotFailTheRequest(t *testing.T) {
 	tenantRoot := vaultpaths.Paths{Root: v.vault}.TenantRoot(acctDel)
 	require.NoError(t, os.MkdirAll(tenantRoot, 0o755))
 	now := time.Now()
-	// Occupy both possible targets (this second and the next).
-	for _, ts := range []time.Time{now, now.Add(time.Second)} {
+	// Occupy every target a slow request could pick.
+	for i := range 120 {
+		ts := now.Add(time.Duration(i) * time.Second)
 		require.NoError(t, os.MkdirAll(filepath.Join(v.vault, "tenants", account.DirectoryName(acctDel, ts)), 0o755))
 	}
 	require.Equal(t, http.StatusNoContent, v.do(acctDel, `{"password":"`+password+`"}`).code)
