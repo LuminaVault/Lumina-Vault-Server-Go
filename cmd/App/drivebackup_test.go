@@ -90,10 +90,12 @@ func TestDriveBackupOnMountsRoutesAndRunsJobs(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return state(res.Job.ID) == "cancelled" }, 20*time.Second, 50*time.Millisecond)
 
-	// SIGTERM ends ctx: the client takes no more jobs, and stop leaves the pool idle.
+	// SIGTERM ends ctx: the client takes no more jobs, and stop leaves the pool
+	// idle. A connection whose query ctx ended is closed in the background, so
+	// it can leave the pool a moment after stop returns.
 	cancel()
 	stop()
-	require.Zero(t, pool.Stat().AcquiredConns())
+	require.Eventually(t, func() bool { return pool.Stat().AcquiredConns() == 0 }, 20*time.Second, 5*time.Millisecond)
 	res, err = inserter.Insert(context.Background(), backup.DriveBackupArgs{TenantID: uuid.New(), Manual: true}, nil)
 	require.NoError(t, err)
 	// Not require.Never: it polls from a goroutine and can return while the last
