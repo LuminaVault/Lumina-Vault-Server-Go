@@ -102,11 +102,11 @@ func TestCORSPreflightAllowsWebClientHeaders(t *testing.T) {
 	req := httptest.NewRequest(http.MethodOptions, "/v1/test/protected", nil)
 	req.Header.Set("Origin", "https://app.luminavault.fyi")
 	req.Header.Set("Access-Control-Request-Method", "POST")
-	req.Header.Set("Access-Control-Request-Headers", "content-type,authorization,idempotency-key,x-vault-id,x-lv-client-caps")
+	req.Header.Set("Access-Control-Request-Headers", "content-type,authorization,idempotency-key,x-vault-id,x-lv-client-caps,if-match,if-none-match")
 	rec := do(t, newTestServer(), req)
 	require.Less(t, rec.Code, 300)
-	allowed := strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers"))
-	for _, h := range []string{"idempotency-key", "x-vault-id", "x-lv-client-caps"} {
+	allowed := strings.Split(strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers")), ",")
+	for _, h := range []string{"idempotency-key", "x-vault-id", "x-lv-client-caps", "if-match", "if-none-match"} {
 		require.Contains(t, allowed, h)
 	}
 }
