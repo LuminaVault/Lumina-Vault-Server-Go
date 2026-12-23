@@ -10,6 +10,12 @@ var (
 	ChatByUser = Policy{Name: "chatByUser", Max: 30, Window: 60 * time.Second, TierScale: StandardTierScale}
 	// ConversationByUser also covers /v1/hermes/runs in Swift.
 	ConversationByUser = Policy{Name: "conversationByUser", Max: 30, Window: 60 * time.Second, TierScale: StandardTierScale}
+	// ConversationReadByUser limits the chat reads: the inbox, the list, one
+	// conversation and its traces. Every page of the web app reads the inbox, so
+	// on ConversationByUser, 10 a minute on the lowest plan, moving around the app
+	// used up what a message is sent from. Like VaultReadByUser it has no scale:
+	// a plan decides how much someone can ask, not whether they can look. Go only.
+	ConversationReadByUser = Policy{Name: "conversationReadByUser", Max: 120, Window: 60 * time.Second}
 	// SkillRunByUser is manual runs only. Cron and event runs bypass the middleware.
 	SkillRunByUser = Policy{Name: "skillRunByUser", Max: 10, Window: 60 * time.Second, TierScale: StandardTierScale}
 	// SkillOutputsByUser is the Today feed, a polled read, so it has no scale.
