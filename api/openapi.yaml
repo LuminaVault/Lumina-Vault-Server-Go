@@ -18840,7 +18840,9 @@ components:
           items: { $ref: '#/components/schemas/VaultFileDTO' }
         limit: { type: integer }
         # Keyset cursor: pass back as `?before=` for the next page. Absent or
-        # null means the listing is exhausted.
+        # null means the listing is exhausted. It holds whole seconds, so a page
+        # with a cursor also has every file of its last second: it can be longer
+        # than `limit`, and no file falls between two pages.
         nextBefore: { type: string, format: date-time, nullable: true }
 
     VaultUploadResponse:

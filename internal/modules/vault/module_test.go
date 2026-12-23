@@ -262,7 +262,11 @@ func TestVaultRoutes(t *testing.T) {
 	t.Run("list respects limit and next-before", func(t *testing.T) {
 		u := v.user("trial")
 		for i := range 3 {
-			v.upload(u, fmt.Sprintf("n%d.md", i), "x")
+			path := v.upload(u, fmt.Sprintf("n%d.md", i), "x")
+			// A page takes all of its last second, so give each file its own.
+			_, err := v.pool.Exec(context.Background(), `UPDATE vault_files SET created_at = created_at - $3 * interval '1 minute'
+				WHERE tenant_id = $1 AND path = $2`, u, path, i)
+			require.NoError(t, err)
 		}
 		list := v.list(u, "?limit=2")
 		require.Len(t, list.Files, 2)
