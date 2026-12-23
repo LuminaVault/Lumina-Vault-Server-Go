@@ -262,6 +262,41 @@ func TestCrossTenantConversationIsNotFound(t *testing.T) {
 	assert.Empty(t, list.Conversations)
 }
 
+// Opening the app reads the inbox and the open conversation on every page, so
+// those reads must not spend the budget a message is sent from. The lowest plan
+// has 10 sends a minute: reads that shared it had the 11th request, the
+// message itself, refused.
+func TestReadingChatsLeavesTheSendBudgetAlone(t *testing.T) {
+	v := newEnv(t, nil)
+	user := v.tenant()
+	_, err := v.pool.Exec(context.Background(), `UPDATE users SET tier = 'lapsed' WHERE id = $1`, user)
+	require.NoError(t, err)
+	dto := v.create(user, `{"title":"x"}`) // send 1
+	path := "/v1/conversations/" + dto.ID.String()
+	for range 8 {
+		for _, read := range []string{"/v1/chat/inbox", "/v1/conversations", path, path + "/traces"} {
+			require.Equal(t, http.StatusOK, v.do(user, http.MethodGet, read, "").Code, read)
+		}
+	}
+	for i := 2; i <= 10; i++ {
+		rec := v.do(user, http.MethodPost, path+"/messages/stream", `{"content":"hello"}`)
+		require.Equal(t, http.StatusOK, rec.Code, "send %d: %s", i, rec.Body.String())
+	}
+	rec := v.do(user, http.MethodPost, path+"/messages/stream", `{"content":"hello"}`)
+	assert.Equal(t, http.StatusTooManyRequests, rec.Code, "sends keep their limit")
+	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+	assert.Equal(t, http.StatusOK, v.do(user, http.MethodGet, path, "").Code, "a spent send budget still lets the chat open")
+}
+
+func TestReadingChatsHasALimitOfItsOwn(t *testing.T) {
+	v := newEnv(t, nil)
+	user := v.tenant()
+	for range ratelimit.ConversationReadByUser.Max {
+		require.Equal(t, http.StatusOK, v.do(user, http.MethodGet, "/v1/chat/inbox", "").Code)
+	}
+	assert.Equal(t, http.StatusTooManyRequests, v.do(user, http.MethodGet, "/v1/conversations", "").Code)
+}
+
 func TestConversationsRequireAuth(t *testing.T) {
 	v := newEnv(t, nil)
 	for _, path := range []string{"/v1/conversations", "/v1/chat/inbox", "/v1/me/chat-preferences", "/v1/me/preferences/hybrid-execution"} {
