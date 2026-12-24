@@ -26,11 +26,15 @@ type Purpose int
 const (
 	PurposeCalendar Purpose = iota
 	PurposeGmail
+	PurposeDrive
 )
 
 func (p Purpose) scope() string {
-	if p == PurposeGmail {
+	switch p {
+	case PurposeGmail:
 		return scopeGmailConnect
+	case PurposeDrive:
+		return scopeDriveConnect
 	}
 	return scopeCalendarConnect
 }
@@ -38,6 +42,7 @@ func (p Purpose) scope() string {
 const (
 	appCallbackBase      = "luminavault://oauth/google-calendar"
 	gmailAppCallbackBase = "luminavault://oauth/google-gmail"
+	driveAppCallbackBase = "luminavault://oauth/google-drive"
 	sessionTTL           = 600 * time.Second
 )
 
@@ -46,6 +51,10 @@ var (
 	ErrNotConfigured = errors.New("calendar oauth: not configured")
 	ErrInvalidReturn = errors.New("calendar oauth: invalid returnTo")
 )
+
+// errAccountMismatch is a connect that would have replaced the Google account a
+// Drive backup uses, or is about to.
+var errAccountMismatch = errors.New("calendar oauth: another Google account is connected")
 
 type session struct {
 	tenant    uuid.UUID
@@ -103,6 +112,13 @@ type GmailStatus struct {
 	NeedsReauth       bool
 	AccountEmail      *string
 	CalendarConnected bool
+}
+
+// DriveStatus is the Drive half of the shared grant, read like GmailStatus.
+type DriveStatus struct {
+	Connected    bool
+	NeedsReauth  bool
+	AccountEmail *string
 }
 
 // Google holds the Google side of the module: GoogleCalendarOAuthService with
@@ -208,15 +224,42 @@ func (g *Google) GmailStatus(ctx context.Context, tenant uuid.UUID) (GmailStatus
 	return out, nil
 }
 
+// DriveStatus is GmailStatus for Drive.
+func (g *Google) DriveStatus(ctx context.Context, tenant uuid.UUID) (DriveStatus, error) {
+	a, err := g.account(ctx, tenant)
+	if err != nil || a == nil || !grants(&a.Scope, scopeDriveFile) {
+		return DriveStatus{}, err
+	}
+	return DriveStatus{
+		Connected:    a.Status == "connected",
+		NeedsReauth:  a.Status == "needs_reauth",
+		AccountEmail: a.AccountEmail,
+	}, nil
+}
+
+// DisconnectDrive stops backing up. When the same grant also serves Calendar
+// or Gmail, only the Drive scope goes; otherwise the whole grant is revoked.
+func (g *Google) DisconnectDrive(ctx context.Context, tenant uuid.UUID) error {
+	a, err := g.account(ctx, tenant)
+	if err != nil || a == nil {
+		return err
+	}
+	if servesOtherThan(a.Scope, scopeDriveFile) {
+		return g.q.SetAccountScope(ctx, db.SetAccountScopeParams{TenantID: tenant, Scope: withoutDrive(a.Scope), Now: g.now()})
+	}
+	g.revokeRemote(ctx, tenant)
+	return g.q.DeleteGoogleAccount(ctx, tenant)
+}
+
 // DisconnectGmail stops reading mail. When the same grant also serves
-// Calendar, Google has no per-scope revoke, so the scope is dropped locally
-// and Calendar stays. Otherwise the whole grant is revoked and the row deleted.
+// Calendar or Drive, Google has no per-scope revoke, so the scope is dropped locally
+// and the others stay. Otherwise the whole grant is revoked and the row deleted.
 func (g *Google) DisconnectGmail(ctx context.Context, tenant uuid.UUID) error {
 	a, err := g.account(ctx, tenant)
 	if err != nil || a == nil {
 		return err
 	}
-	if grants(&a.Scope, scopeCalendarEvents) {
+	if servesOtherThan(a.Scope, scopeGmailReadonly) {
 		return g.q.SetAccountScope(ctx, db.SetAccountScopeParams{TenantID: tenant, Scope: withoutGmail(a.Scope), Now: g.now()})
 	}
 	g.revokeRemote(ctx, tenant)
@@ -224,8 +267,8 @@ func (g *Google) DisconnectGmail(ctx context.Context, tenant uuid.UUID) error {
 }
 
 // Disconnect revokes and forgets, and purges the tenant's cached Google events
-// whatever state the grant was in. If the grant also serves Gmail, only the
-// Calendar scope goes.
+// whatever state the grant was in. If the grant also serves Gmail or Drive,
+// only the Calendar scope goes.
 func (g *Google) Disconnect(ctx context.Context, tenant uuid.UUID) error {
 	a, err := g.account(ctx, tenant)
 	if err != nil {
@@ -233,7 +276,7 @@ func (g *Google) Disconnect(ctx context.Context, tenant uuid.UUID) error {
 	}
 	switch {
 	case a == nil:
-	case grants(&a.Scope, scopeGmailReadonly):
+	case servesOtherThan(a.Scope, scopeCalendarEvents):
 		if err := g.q.SetAccountScopeClearSyncToken(ctx, db.SetAccountScopeClearSyncTokenParams{TenantID: tenant, Scope: withoutCalendar(a.Scope), Now: g.now()}); err != nil {
 			return err
 		}
@@ -259,8 +302,9 @@ func (g *Google) revokeRemote(ctx context.Context, tenant uuid.UUID) {
 }
 
 // Start mints the state, stores the session and returns the consent URL.
-// returnTo (nil for the iOS app) must be on an allowed web origin.
-func (g *Google) Start(_ context.Context, tenant uuid.UUID, returnTo *string, purpose Purpose) (string, error) {
+// returnTo (nil for the iOS app) must be on an allowed web origin. A Drive
+// connect suggests the stored account, because the callback refuses another.
+func (g *Google) Start(ctx context.Context, tenant uuid.UUID, returnTo *string, purpose Purpose) (string, error) {
 	if !g.configured {
 		return "", ErrNotConfigured
 	}
@@ -274,7 +318,14 @@ func (g *Google) Start(_ context.Context, tenant uuid.UUID, returnTo *string, pu
 	}
 	state := ids.Upper(uuid.New()) + "." + ids.Upper(uuid.New())
 	g.sessions.put(state, session{tenant: tenant, startedAt: g.now(), returnTo: webReturn, purpose: purpose})
-	return g.oauth.authorizeURL(state, purpose.scope()), nil
+	authorize := g.oauth.authorizeURL(state, purpose.scope())
+	if purpose == PurposeDrive {
+		// Only a suggestion, so a failed read is no reason to stop.
+		if a, err := g.account(ctx, tenant); err == nil && a != nil && a.AccountEmail != nil && *a.AccountEmail != "" {
+			authorize += "&login_hint=" + percentEncode(*a.AccountEmail, queryItemAllowed)
+		}
+	}
+	return authorize, nil
 }
 
 // handleCallback handles Google's redirect and returns where to send the
@@ -293,6 +344,8 @@ func (g *Google) handleCallback(ctx context.Context, state string, code, callbac
 		base = *sess.returnTo
 	case sess.purpose == PurposeGmail:
 		base = gmailAppCallbackBase
+	case sess.purpose == PurposeDrive:
+		base = driveAppCallbackBase
 	}
 	if callbackErr != nil {
 		slog.InfoContext(ctx, "calendar oauth declined", "error", *callbackErr)
@@ -302,7 +355,13 @@ func (g *Google) handleCallback(ctx context.Context, state string, code, callbac
 		reason := "missing_code"
 		return redirectTo(base, "error", &reason)
 	}
-	if err := g.connect(ctx, sess, *code); err != nil {
+	err := g.connect(ctx, sess, *code)
+	if errors.Is(err, errAccountMismatch) {
+		slog.InfoContext(ctx, "calendar oauth refused: another Google account is connected", "tenant", sess.tenant)
+		reason := "account_mismatch"
+		return redirectTo(base, "error", &reason)
+	}
+	if err != nil {
 		slog.ErrorContext(ctx, "calendar oauth exchange failed", "error", err)
 		reason := "exchange_failed"
 		return redirectTo(base, "error", &reason)
@@ -315,16 +374,34 @@ func (g *Google) connect(ctx context.Context, sess session, code string) error {
 	if err != nil {
 		return err
 	}
-	// Swift reads the existing row with try?, so a failed read means no row.
-	var existing *string
-	if a, err := g.account(ctx, sess.tenant); err == nil && a != nil {
-		existing = &a.Scope
+	// Swift reads the existing row with try? and takes a failed read for no row.
+	// Here that could replace a Drive backup's account, so it fails the connect.
+	row, err := g.account(ctx, sess.tenant)
+	if err != nil {
+		return err
 	}
-	exchanged.scope = ptr(effectiveScope(exchanged.scope, existing, sess.purpose.scope()))
 	var email *string
 	if exchanged.idToken != nil {
 		email = emailFromIDToken(*exchanged.idToken)
 	}
+	requested := sess.purpose.scope()
+	var existing, had *string // had is existing, unless that is another account's
+	if row != nil {
+		existing, had = &row.Scope, &row.Scope
+		if differentAccounts(row.AccountEmail, email) {
+			// The refused account's grant is not revoked: another Lumina user may
+			// rely on it.
+			if sess.purpose == PurposeDrive || grants(&row.Scope, scopeDriveFile) {
+				return errAccountMismatch
+			}
+			had = nil
+		}
+	}
+	scope := effectiveScope(exchanged.scope, existing, requested)
+	if exchanged.scope != nil && *exchanged.scope != "" {
+		scope = withoutUnasked(scope, had, requested)
+	}
+	exchanged.scope = &scope
 	if err := g.tokens.storeInitialTokens(ctx, sess.tenant, exchanged, email); err != nil {
 		return err
 	}
@@ -334,6 +411,32 @@ func (g *Google) connect(ctx context.Context, sess session, code string) error {
 		slog.WarnContext(ctx, "calendar initial sync failed", "tenant", sess.tenant, "error", err)
 	}
 	return nil
+}
+
+// differentAccounts reports whether two emails are known and differ.
+func differentAccounts(a, b *string) bool {
+	return a != nil && b != nil && *a != "" && *b != "" && !strings.EqualFold(*a, *b)
+}
+
+// withoutUnasked drops the products from a scope Google returned that the
+// account did not have here (had, nil for none) and that this flow did not
+// request. Google keeps a grant after a disconnect that was only local, and
+// include_granted_scopes returns all of it, so a disconnected product would
+// otherwise come back with the next connect. Other scopes stay.
+func withoutUnasked(returned string, had *string, requested string) string {
+	for _, p := range []struct {
+		scope   string
+		without func(string) string
+	}{
+		{scopeCalendarEvents, withoutCalendar},
+		{scopeGmailReadonly, withoutGmail},
+		{scopeDriveFile, withoutDrive},
+	} {
+		if !grants(had, p.scope) && !grants(&requested, p.scope) {
+			returned = p.without(returned)
+		}
+	}
+	return returned
 }
 
 // effectiveScope is what to store when Google's token response omits `scope`

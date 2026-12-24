@@ -3,6 +3,7 @@ package chunkindex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"lumina/internal/dbtest"
 	"lumina/internal/embedding"
 	"lumina/internal/memorystore"
@@ -43,6 +44,9 @@ func TestAgainstPostgres(t *testing.T) {
 		"RejectedMemoriesLeaveTheChunkArm":  testRejectedExcluded,
 		"SpaceScopesTheChunkArm":            testSpaceScope,
 		"HybridSearchMergesArmsAndDedupes":  testHybridIntegration,
+		"NaturalQuestionCitesTheNote":       testNaturalQuestion,
+		"RareNameBeatsManyCommonWords":      testRareNameWins,
+		"AnyWordChunksKeepTheirScope":       testAnyWordChunkScope,
 		"BrokenChunkArmDegradesToDocuments": testBrokenChunkArm,
 		"ReplaceChunksCountMismatch":        testCountMismatch,
 		"IndexerWritesTheLinkGraph":         testIndexerLinks,
@@ -50,6 +54,8 @@ func TestAgainstPostgres(t *testing.T) {
 		"ReresolvePendingLeavesResolved":    testReresolvePending,
 		"LinkReadsAreTenantScoped":          testLinkTenancy,
 		"OrphansAndCounts":                  testOrphansAndCounts,
+		"GeneratedNoteIsFoundAndUpdated":    testGeneratedNote,
+		"BackfillReachesGeneratedFiles":     testBackfillGenerated,
 	} {
 		t.Run(name, func(t *testing.T) { fn(t, pool) })
 	}
@@ -113,6 +119,89 @@ func search(t *testing.T, pool *pgxpool.Pool, tenant uuid.UUID, query string) []
 	hits, err := NewChunkRepository(pool).HybridSearch(context.Background(), tenant, query, embedText(t, query, tenant), 5, nil)
 	require.NoError(t, err)
 	return hits
+}
+
+// Without a vector, a question whose words are not all in the note still cites the
+// section that answers it.
+func testNaturalQuestion(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	id := seed(t, pool, tenant, "projects/hermes.md", searchDocument)
+	for i := range 5 {
+		seed(t, pool, tenant, fmt.Sprintf("other-%d.md", i), fmt.Sprintf("# Other %d\n\nPeople say this note is about lunch.", i))
+	}
+	seed(t, pool, newTenant(t, pool), "theirs.md", searchDocument)
+	h := NewHybrid(memorystore.New(pool, nil), NewChunkRepository(pool))
+
+	hits, err := h.Search(ctx, tenant, "What does my note say about zarquonfallback, please?", nil, 5, memorystore.SearchOptions{})
+	require.NoError(t, err)
+	require.NotEmpty(t, hits)
+	assert.Equal(t, id, hits[0].ID)
+	require.NotNil(t, hits[0].Citation)
+	assert.Equal(t, []string{"Hermes routing", "Fallbacks"}, hits[0].Citation.HeadingPath)
+	assert.Contains(t, *hits[0].Snippet, "[zarquonfallback]")
+	for _, hit := range hits {
+		assert.Equal(t, tenant, hit.TenantID)
+	}
+
+	exact, err := h.Search(ctx, tenant, "zarquonfallback codeword", nil, 5, memorystore.SearchOptions{})
+	require.NoError(t, err)
+	require.Len(t, exact, 1)
+	assert.Equal(t, id, exact[0].ID)
+}
+
+// A long question shares many common words with other notes. Together they must not
+// outweigh the one name that only the right note holds.
+func testRareNameWins(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	for i := range 60 {
+		content := fmt.Sprintf("# Week %d\n\nLunch and errands.", i)
+		if i%3 == 0 {
+			content = fmt.Sprintf("# Week %d\n\nProject meeting today about the budget, the team and the schedule.", i)
+		}
+		seed(t, pool, tenant, fmt.Sprintf("week-%d.md", i), content)
+	}
+	id := seed(t, pool, tenant, "lamp.md", "# Lamp\n\nThe zebralamp is kept in the blue cupboard.")
+	contribution := memorystore.ModelContribution(memorystore.OperationCreate, memorystore.SourceChat, nil, nil, nil)
+	answer, err := memorystore.New(pool, nil).Create(ctx, memorystore.CreateParams{
+		Tenant: tenant, Contribution: &contribution,
+		Content: "The zebralamp was not in any project meeting about the team budget schedule today.",
+	})
+	require.NoError(t, err)
+	h := NewHybrid(memorystore.New(pool, nil), NewChunkRepository(pool))
+
+	hits, err := h.Search(ctx, tenant, "Can you remind me what my note says about the zebralamp from the project meeting today, the team budget and the schedule?", nil, 5, memorystore.SearchOptions{})
+	require.NoError(t, err)
+	require.NotEmpty(t, hits)
+	assert.Equal(t, id, hits[0].ID)
+	var count int64
+	require.NoError(t, pool.QueryRow(ctx, `SELECT query_hit_count FROM memories WHERE id = $1`, answer.ID).Scan(&count))
+	assert.LessOrEqual(t, count, int64(1), "one search counts one hit")
+}
+
+func testAnyWordChunkScope(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	id := seed(t, pool, tenant, "projects/hermes.md", searchDocument)
+	r := NewChunkRepository(pool)
+	const query = "giraffe zarquonfallback"
+
+	hits, err := r.AnyWordSearch(ctx, tenant, query, 5, nil)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	other := uuid.New()
+	hits, err = r.AnyWordSearch(ctx, tenant, query, 5, &other)
+	require.NoError(t, err)
+	assert.Empty(t, hits, "another Space")
+	hits, err = r.AnyWordSearch(ctx, newTenant(t, pool), query, 5, nil)
+	require.NoError(t, err)
+	assert.Empty(t, hits, "another tenant")
+	_, err = pool.Exec(ctx, `UPDATE memories SET review_state = 'rejected' WHERE id = $1`, id)
+	require.NoError(t, err)
+	hits, err = r.AnyWordSearch(ctx, tenant, query, 5, nil)
+	require.NoError(t, err)
+	assert.Empty(t, hits, "a rejected memory")
 }
 
 func testCitationPointsAtSource(t *testing.T, pool *pgxpool.Pool) {

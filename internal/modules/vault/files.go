@@ -10,10 +10,12 @@ import (
 	"lumina/internal/vaultaccess"
 	"lumina/internal/vaultfiles"
 	"lumina/internal/wire"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -301,32 +303,50 @@ func (m *Module) list(c *echo.Context) error {
 		add("path ILIKE $%d", "%"+likeEscaper.Replace(norm.NFC.String(q))+"%")
 	}
 
-	args = append(args, limit)
-	// where holds only the fixed clauses above; every value is a parameter.
-	query := `SELECT ` + vaultfiles.Columns + ` FROM vault_files WHERE ` + strings.Join(where, " AND ") +
-		` ORDER BY created_at DESC, id DESC LIMIT $` + strconv.Itoa(len(args))
-	rows, err := m.pool.Query(ctx, query, args...)
+	files, err := m.listPage(ctx, where, args, limit)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 	out := fileListResponse{Files: []fileDTO{}, Limit: limit}
-	var last *vaultfiles.VaultFile
-	for rows.Next() {
-		f, err := vaultfiles.Scan(rows)
+	if len(files) == limit && files[limit-1].CreatedAt != nil {
+		// The cursor holds whole seconds and the next page starts before it, so this
+		// page also takes what is left of its last second. An import writes many files
+		// a second, and they would be on no page otherwise.
+		last := files[limit-1]
+		rest, err := m.listPage(ctx,
+			append(where, fmt.Sprintf("created_at >= $%d AND (created_at, id) < ($%d, $%d)", len(args)+1, len(args)+2, len(args)+3)),
+			append(args, last.CreatedAt.Truncate(time.Second), *last.CreatedAt, last.ID), math.MaxInt32)
 		if err != nil {
 			return err
 		}
-		out.Files = append(out.Files, toDTO(f))
-		last = f
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(out.Files) == limit && last != nil {
+		files = append(files, rest...)
 		out.NextBefore = wireTime(last.CreatedAt)
 	}
+	for _, f := range files {
+		out.Files = append(out.Files, toDTO(f))
+	}
 	return wire.JSON(c, http.StatusOK, out)
+}
+
+// listPage reads the files that match where, newest first. where holds only fixed
+// clauses; every value is a parameter in args.
+func (m *Module) listPage(ctx context.Context, where []string, args []any, limit int) ([]*vaultfiles.VaultFile, error) {
+	query := `SELECT ` + vaultfiles.Columns + ` FROM vault_files WHERE ` + strings.Join(where, " AND ") +
+		` ORDER BY created_at DESC, id DESC LIMIT $` + strconv.Itoa(len(args)+1)
+	rows, err := m.pool.Query(ctx, query, append(args, limit)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var files []*vaultfiles.VaultFile
+	for rows.Next() {
+		f, err := vaultfiles.Scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, f)
+	}
+	return files, rows.Err()
 }
 
 // likeEscaper stops "%" and "_" widening a filename search.

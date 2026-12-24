@@ -149,14 +149,17 @@ func New(pool *pgxpool.Pool, opts Options) *Module {
 // middleware, conversationByUser, then Entitlement .memoryQuery; the stream route
 // registers on the same group (ConversationController gets no streamRouter), so it
 // has no in-flight limit. /v1/chat: jwt and conversationByUser. The two preference
-// groups: jwt and settingsByUser.
+// groups: jwt and settingsByUser. Go only: the reads count on
+// conversationReadByUser instead, so looking around never costs a message.
 func (m *Module) Register(r httpserver.Router, _ echo.MiddlewareFunc) {
 	conv := m.chain(m.opts.Identify, m.opts.Hermes, m.opts.Profile,
 		ratelimit.TieredMiddleware(m.opts.Limits, ratelimit.ConversationByUser, ratelimit.UserOrIPKey, m.tier), m.opts.Gate)
+	readLimit := ratelimit.Middleware(m.opts.Limits, ratelimit.ConversationReadByUser, ratelimit.UserOrIPKey)
+	read := m.chain(m.opts.Identify, m.opts.Hermes, m.opts.Profile, readLimit, m.opts.Gate)
 	r.POST("/v1/conversations", m.create, conv...)
-	r.GET("/v1/conversations", m.list, conv...)
-	r.GET("/v1/conversations/:id", m.getOne, conv...)
-	r.GET("/v1/conversations/:id/traces", m.traces, conv...)
+	r.GET("/v1/conversations", m.list, read...)
+	r.GET("/v1/conversations/:id", m.getOne, read...)
+	r.GET("/v1/conversations/:id/traces", m.traces, read...)
 	r.DELETE("/v1/conversations/:id", m.delete, conv...)
 	r.POST("/v1/conversations/:id/messages/stream", m.streamReply, conv...)
 	r.Streaming(http.MethodPost, "/v1/conversations/:id/messages/stream")
@@ -169,8 +172,7 @@ func (m *Module) Register(r httpserver.Router, _ echo.MiddlewareFunc) {
 		}
 	}
 
-	inbox := m.chain(m.opts.Identify, ratelimit.TieredMiddleware(m.opts.Limits, ratelimit.ConversationByUser, ratelimit.UserOrIPKey, m.tier))
-	r.GET("/v1/chat/inbox", m.inbox, inbox...)
+	r.GET("/v1/chat/inbox", m.inbox, m.chain(m.opts.Identify, readLimit)...)
 	settings := m.chain(m.opts.Identify, ratelimit.Middleware(m.opts.Limits, ratelimit.SettingsByUser, ratelimit.UserOrIPKey))
 	r.GET("/v1/me/chat-preferences", m.getPreferences, settings...)
 	r.PUT("/v1/me/chat-preferences", m.putPreferences, settings...)

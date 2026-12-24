@@ -25,7 +25,8 @@ type Module interface {
 }
 
 // Router is what modules see: Echo's route methods plus Streaming, which
-// exempts an SSE route from gzip.
+// exempts an SSE route from gzip, and PublicCORS, which hands a path's
+// cross-origin handling to its module.
 type Router interface {
 	GET(path string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) echo.RouteInfo
 	POST(path string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) echo.RouteInfo
@@ -33,7 +34,13 @@ type Router interface {
 	PATCH(path string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) echo.RouteInfo
 	DELETE(path string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) echo.RouteInfo
 	HEAD(path string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) echo.RouteInfo
+	OPTIONS(path string, h echo.HandlerFunc, m ...echo.MiddlewareFunc) echo.RouteInfo
 	Streaming(method, path string)
+	// PublicCORS takes path out of the origin allowlist and the CORS
+	// middleware: any origin may call it, and its module writes the CORS
+	// headers and registers OPTIONS. Only for a path that never reads a cookie
+	// or a session.
+	PublicCORS(path string)
 }
 
 type Deps struct {
@@ -51,10 +58,26 @@ const AASA = `{"webcredentials":{"apps":["84X9WYBF36.com.lumina.fernando"]}}`
 
 type server struct {
 	*echo.Echo
-	streaming map[string]bool // "METHOD path"
+	streaming  map[string]bool // "METHOD path"
+	publicCORS map[string]bool // path
 }
 
 func (s *server) Streaming(method, path string) { s.streaming[method+" "+path] = true }
+
+func (s *server) PublicCORS(path string) { s.publicCORS[path] = true }
+
+// unlessPublicCORS runs mw on every request except those to a PublicCORS path.
+func (s *server) unlessPublicCORS(mw echo.MiddlewareFunc) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		guarded := mw(next)
+		return func(c *echo.Context) error {
+			if s.publicCORS[c.Path()] {
+				return next(c)
+			}
+			return guarded(c)
+		}
+	}
+}
 
 // New returns the configured Echo instance.
 func New(cfg config.Config, deps Deps) *echo.Echo {
@@ -65,7 +88,7 @@ func New(cfg config.Config, deps Deps) *echo.Echo {
 		AllowOverwritingRoute:   true,
 		MethodNotAllowedHandler: notFound,
 		OptionsMethodHandler:    notFound,
-	})}), streaming: map[string]bool{}}
+	})}), streaming: map[string]bool{}, publicCORS: map[string]bool{}}
 	e := s.Echo
 	e.HTTPErrorHandler = wire.HTTPErrorHandler
 	e.Pre(normalizePath())
@@ -94,9 +117,9 @@ func New(cfg config.Config, deps Deps) *echo.Echo {
 		},
 	}))
 	if len(cfg.CORSAllowedOrigins) > 0 {
-		e.Use(allowedOrigins(cfg.CORSAllowedOrigins))
+		e.Use(s.unlessPublicCORS(allowedOrigins(cfg.CORSAllowedOrigins)))
 	}
-	e.Use(cors(cfg.CORSAllowedOrigins))
+	e.Use(s.unlessPublicCORS(cors(cfg.CORSAllowedOrigins)))
 	e.Use(oneSegmentParams())
 
 	e.GET("/health", func(c *echo.Context) error { return wire.Text(c, http.StatusOK, "ok") })
@@ -213,21 +236,25 @@ func allowedOrigins(origins []string) echo.MiddlewareFunc {
 // corsAllowHeaders is every request header the web client sends. A header
 // missing here fails the browser's preflight, and the request never leaves
 // the browser: Idempotency-Key broke web capture, X-LV-Client-Caps broke web
-// chat, and X-Vault-ID breaks every call once a vault is active.
+// chat, If-None-Match broke New note, web capture of files and the copy kept
+// after a conflict, and X-Vault-ID breaks every call once a vault is active.
 // Hummingbird treats every OPTIONS with an Origin as a preflight, while Echo
 // also wants Access-Control-Request-Method, so that header is filled in.
 var corsAllowHeaders = []string{
 	echo.HeaderContentType, echo.HeaderAuthorization,
-	"Idempotency-Key", "X-Vault-ID", "X-LV-Client-Caps", "If-Match",
+	"Idempotency-Key", "X-Vault-ID", "X-LV-Client-Caps", "If-Match", "If-None-Match",
 }
 
 func cors(origins []string) echo.MiddlewareFunc {
 	conf := middleware.CORSConfig{AllowOrigins: []string{"*"}}
 	if len(origins) > 0 {
 		conf = middleware.CORSConfig{
-			AllowOrigins:     origins,
-			AllowHeaders:     corsAllowHeaders,
-			AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodPatch},
+			AllowOrigins: origins,
+			AllowHeaders: corsAllowHeaders,
+			AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodPatch},
+			// Without this a browser hides Retry-After from the web client, which
+			// then guesses how long to wait after a 429.
+			ExposeHeaders:    []string{echo.HeaderRetryAfter},
 			AllowCredentials: true,
 			MaxAge:           600,
 		}

@@ -59,7 +59,9 @@ func New(pool *pgxpool.Pool, cfg Config, box *secretbox.Box) Service {
 // EmbeddingReembedService reads (embeddingRegistry.activeKind in App+build.swift).
 func NewWithKind(pool *pgxpool.Pool, cfg Config, box *secretbox.Box) (Service, Kind) {
 	registry := Bootstrap(pool, cfg)
-	if box == nil {
+	// Off is off for every tenant: a tenant's own key would put one model's
+	// vectors beside another's NULLs and nothing would re-embed the rest.
+	if box == nil || registry.ActiveKind == KindOff {
 		return registry.Active, registry.ActiveKind
 	}
 	return &tenantAware{
@@ -76,6 +78,11 @@ func Bootstrap(pool *pgxpool.Pool, cfg Config) Registry {
 	requested, ok := ParseKind(cfg.Provider)
 	if !ok {
 		requested = KindDeterministic
+	}
+	if requested == KindOff {
+		// No fallback chain: a fallback would quietly turn embeddings back on.
+		slog.Info("embedding registry active=off: no provider is called, rows are saved without an embedding and search runs lexically")
+		return Registry{Active: Off{}, ActiveKind: KindOff, FallbackKinds: []Kind{}}
 	}
 
 	var fallbackKinds []Kind

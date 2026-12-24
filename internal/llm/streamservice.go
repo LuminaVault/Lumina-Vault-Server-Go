@@ -363,6 +363,10 @@ func (s *RoutedStreamService) ChatStream(ctx context.Context, sessionKey, sessio
 			s.streamDecided(ctx, sessionKey, sessionID, req, *plan.freeLane, forward, fail)
 			return
 		}
+		if plan.direct != nil {
+			s.streamDecided(ctx, sessionKey, sessionID, req, *plan.direct, forward, fail)
+			return
+		}
 		started := time.Now()
 		outputCharacters := 0
 		request := req
@@ -419,7 +423,10 @@ type managedAutoRoute struct {
 
 type managedPlan struct {
 	freeLane *Decision
-	route    *managedAutoRoute
+	// direct is a managed decision with Anthropic in front, which the transport
+	// streams itself and settles; the gateway cannot dispatch to Anthropic.
+	direct *Decision
+	route  *managedAutoRoute
 }
 
 func (s *RoutedStreamService) managedPlan(ctx context.Context, req ChatRequest) (managedPlan, error) {
@@ -439,11 +446,18 @@ func (s *RoutedStreamService) managedPlan(ctx context.Context, req ChatRequest) 
 	if picked.Cerberus != nil && picked.Cerberus.IsFreeLane {
 		return managedPlan{freeLane: &picked}, nil
 	}
+	if picked.ManagedTrialPrepended || picked.Primary.Provider == Anthropic {
+		return managedPlan{direct: &picked}, nil
+	}
 	decision := picked.RemovingManagedTrialRoute()
 	c := decision.Cerberus
 	if c == nil || c.Mode != ModeManaged || c.RoutingPolicy != string(PolicyAutoSmart) ||
 		c.DeferredToHermes || c.BYOKKeysRequired ||
 		(decision.Primary.Provider != HermesGateway && decision.Primary.Provider != OpenRouter) {
+		// Pick reserved this decision's predicted cost, and nothing on this path
+		// settles it: the turn runs on the fallback, which decides for itself.
+		// Held, it would count against the month's budget until month end.
+		s.releaseReservation(ctx, c)
 		return managedPlan{}, nil
 	}
 	if c.BudgetDenied {
@@ -498,10 +512,17 @@ func (s *RoutedStreamService) complete(ctx context.Context, route *managedAutoRo
 }
 
 func (s *RoutedStreamService) release(ctx context.Context, route *managedAutoRoute) {
-	if route == nil || s.Telemetry == nil {
+	if route == nil {
 		return
 	}
-	s.Telemetry.Release(context.WithoutCancel(ctx), route.metadata.TenantID, route.metadata.BudgetReservationUsdMicros)
+	s.releaseReservation(ctx, route.metadata)
+}
+
+func (s *RoutedStreamService) releaseReservation(ctx context.Context, c *CerberusMetadata) {
+	if c == nil || s.Telemetry == nil {
+		return
+	}
+	s.Telemetry.Release(context.WithoutCancel(ctx), c.TenantID, c.BudgetReservationUsdMicros)
 }
 
 // byokSelection is the tenant's BYOK primary when they are in BYOK mode. A BYOK tenant

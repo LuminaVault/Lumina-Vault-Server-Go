@@ -19,6 +19,7 @@ func (a *agent) routerModules() []httpserver.Module {
 		}),
 		llmrouter.New(a.pool, llmrouter.Options{
 			Identify: a.identify, Limits: a.limits, Stack: a.stack, Memories: a.memories, Embeddings: a.embeddings,
+			FixDashboard: true,
 		}),
 		llmadmin.New(a.stack.Registry, a.cfg.AdminToken, nil),
 		a.adminModule(),

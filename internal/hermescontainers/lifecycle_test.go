@@ -413,3 +413,35 @@ func TestReprovisionAll(t *testing.T) {
 	require.Contains(t, runs[3], "hermes:new")
 	require.Equal(t, "hermes:new", m.CurrentImage())
 }
+
+// deletingDocker deletes every container row while a container is being
+// removed, as an account deletion does: hermes_tenant_containers cascades from
+// users, and the lifecycle's lock does not cover it.
+type deletingDocker struct {
+	*stubDocker
+	pool *pgxpool.Pool
+}
+
+func (d deletingDocker) Run(ctx context.Context, args []string) (Result, error) {
+	if len(args) > 0 && args[0] == "rm" {
+		if _, err := d.pool.Exec(ctx, `DELETE FROM hermes_tenant_containers`); err != nil {
+			return Result{}, err
+		}
+	}
+	return d.stubDocker.Run(ctx, args)
+}
+
+// ReprovisionAll runs in a goroutine with no recover, so a nil handle here used
+// to end the process.
+func TestReprovisionAllSkipsATenantDeletedMeanwhile(t *testing.T) {
+	e := newLifecycleEnv(t)
+	ctx := context.Background()
+	d := deletingDocker{newStubDocker(), e.pool}
+	m := e.manager(d, 9000, 9100, "", "")
+	_, err := m.EnsureRunning(ctx, e.user(t))
+	require.NoError(t, err)
+	n, err := m.ReprovisionAll(ctx)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Len(t, d.dockerRuns(), 1, "no container is started for a tenant that is gone")
+}

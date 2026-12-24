@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"lumina/internal/chunkindex"
 	"lumina/internal/embedding"
 	"lumina/internal/ids"
 	"lumina/internal/llm"
@@ -39,11 +40,13 @@ var (
 
 // MemoOptions are MemoGeneratorService's dependencies.
 type MemoOptions struct {
-	Transport     llm.ChatTransport
-	Memories      *memorystore.Repository
-	Embeddings    embedding.Service
-	Paths         vaultpaths.Paths
-	Store         *vaultfiles.Store
+	Transport  llm.ChatTransport
+	Memories   *memorystore.Repository
+	Embeddings embedding.Service
+	Paths      vaultpaths.Paths
+	Store      *vaultfiles.Store
+	// Notes makes a saved memo searchable; nil only saves it.
+	Notes         *chunkindex.GeneratedNotes
 	DefaultModel  string
 	MaxIterations int // 0 means 6
 	MaxMemoBytes  int // 0 means 32 KiB
@@ -191,7 +194,7 @@ func (s *MemoService) dispatch(ctx context.Context, tenant uuid.UUID, call toolC
 	if args.Limit != nil {
 		limit = *args.Limit
 	}
-	hits, err := s.opt.Memories.SearchDocuments(ctx, tenant, args.Query, vec, max(1, min(limit, 20)), memorystore.SearchOptions{})
+	hits, err := s.opt.Memories.SearchDocuments(ctx, tenant, args.Query, vec, max(1, min(limit, 20)), memorystore.SearchOptions{SkipGenerated: true})
 	if err != nil {
 		return toolError("session_search failed: " + err.Error())
 	}
@@ -247,12 +250,14 @@ func (s *MemoService) persist(ctx context.Context, tenant uuid.UUID, topic, memo
 	}
 	vaultgit.Touch(tenant, "memo", "", "")
 	sum := sha256.Sum256(data)
-	if _, err := s.opt.Store.Insert(ctx, vaultfiles.UpsertParams{
+	fileID, err := s.opt.Store.Insert(ctx, vaultfiles.UpsertParams{
 		TenantID: tenant, Path: finalRelative, ContentType: "text/markdown",
 		SizeBytes: int64(len(data)), SHA256: hex.EncodeToString(sum[:]),
-	}); err != nil {
+	})
+	if err != nil {
 		return "", err
 	}
+	s.opt.Notes.IndexBestEffort(ctx, chunkindex.GeneratedNote{Tenant: tenant, FileID: fileID, Path: finalRelative, Content: memo})
 	return finalRelative, nil
 }
 

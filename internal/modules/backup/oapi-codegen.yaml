@@ -1,0 +1,14 @@
+# Models only (decisions.md D2); handlers are hand-written on Echo v5.
+# include-operation-ids = this module's Go-only routes in api/openapi.yaml.
+package: backup
+output: internal/modules/backup/models.gen.go
+generate:
+  models: true
+output-options:
+  include-operation-ids: [driveBackupConnect, driveBackupDelete, driveBackupGet, driveBackupPut, driveBackupRun]
+  type-mapping:
+    string:
+      formats:
+        uuid: { type: wire.UUID, import: lumina/internal/wire }
+        date-time: { type: wire.Time, import: lumina/internal/wire }
+        date: { type: string }

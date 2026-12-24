@@ -52,6 +52,10 @@ type Options struct {
 	// ConnectedAppIDs is the registry's app ids: the only values a key's
 	// connectedAppGrants may hold.
 	ConnectedAppIDs []string
+	// ResourceMetadataURL is the RFC 9728 document an unauthenticated call is
+	// pointed at, so a client can start OAuth sign-in. Empty (OAuth off) sends
+	// no challenge, and GET and DELETE /v1/mcp stay unrouted.
+	ResourceMetadataURL string
 }
 
 // ConnectedApps is the user's connected first-party apps as tool sources
@@ -80,6 +84,12 @@ func (m *Module) Register(r httpserver.Router, _ echo.MiddlewareFunc) {
 		ratelimit.Middleware(m.opt.Limits, ratelimit.MCPByUser, ratelimit.UserOrIPKey),
 	}
 	r.POST("/v1/mcp", m.handle, mcpChain...)
+	if m.opt.ResourceMetadataURL != "" {
+		// Streamable HTTP's answer from a server with no event stream and no
+		// session to end. OAuth clients probe for it.
+		r.GET("/v1/mcp", methodNotAllowed, mcpChain[:2]...)
+		r.DELETE("/v1/mcp", methodNotAllowed, mcpChain[:2]...)
+	}
 
 	settings := []echo.MiddlewareFunc{
 		m.opt.Identify,
@@ -152,8 +162,28 @@ func (m *Module) authenticate(next echo.HandlerFunc) echo.HandlerFunc {
 	}
 }
 
+func methodNotAllowed(c *echo.Context) error {
+	c.Response().Header().Set(echo.HeaderAllow, http.MethodPost)
+	return c.NoContent(http.StatusMethodNotAllowed)
+}
+
+// challenge tells an unauthenticated client where to sign in (RFC 9728 §5.1).
+// A bearer that was sent and refused is named invalid_token, which is what
+// makes a client use its refresh token.
+func (m *Module) challenge(c *echo.Context) {
+	if m.opt.ResourceMetadataURL == "" {
+		return
+	}
+	value := `Bearer realm="luminavault", resource_metadata="` + m.opt.ResourceMetadataURL + `"`
+	if _, sent := bearer(c.Request()); sent {
+		value += `, error="invalid_token"`
+	}
+	c.Response().Header().Set(echo.HeaderWWWAuthenticate, value)
+}
+
 func (m *Module) handle(c *echo.Context) error {
 	if _, ok := auth.Identity(c); !ok {
+		m.challenge(c)
 		return auth.ErrUnauthorized
 	}
 	body, err := io.ReadAll(io.LimitReader(c.Request().Body, maxBody+1))
@@ -455,7 +485,9 @@ func (m *Module) caller(c *echo.Context) (caller, error) {
 		return caller{}, err
 	}
 	if conn == nil {
-		return caller{userID: user}, nil
+		// Revoked or replaced since authenticate let it in. Going on would
+		// record the write as the user's own session.
+		return caller{}, auth.ErrUnauthorized
 	}
 	return caller{userID: user, connectionID: &conn.ID, connectionName: &conn.Name, clientKind: &conn.ClientKind}, nil
 }

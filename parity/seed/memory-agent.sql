@@ -52,9 +52,11 @@ VALUES
   ('3a300000-0000-4000-8000-000000000004', '3a000000-0000-4000-8000-0000000000a1', 'notes/memos/other.md', 'text/markdown', 5, 'ma4', '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z', NULL),
   ('3a300000-0000-4000-8000-000000000005', '3a000000-0000-4000-8000-0000000000a2', 'memos/2026-01-03/bens-memo.md', 'text/markdown', 5, 'ma5', '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z', NULL);
 
+-- Without the memories Go gives saved memos, which Swift never indexed.
 CREATE VIEW parity_ma_memories AS
 SELECT id, tenant_id, content, tags, source_vault_file_id, review_state, space_id, origin_kind, origin_provider, origin_model, created_at
-FROM memories WHERE tenant_id IN (SELECT id FROM users WHERE username LIKE 'ma\_%');
+FROM memories WHERE tenant_id IN (SELECT id FROM users WHERE username LIKE 'ma\_%')
+  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL);
 
 CREATE VIEW parity_ma_analytics AS
 SELECT vault_id, actor_user_id, event_name, source, dimensions

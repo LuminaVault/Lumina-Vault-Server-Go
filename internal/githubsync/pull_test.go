@@ -1208,10 +1208,12 @@ func TestPGLockerNoticesALostSession(t *testing.T) {
 	require.Equal(t, 1, killed)
 	require.Eventually(t, func() bool { return alive(ctx) != nil }, 5*time.Second, 10*time.Millisecond)
 	unlock()
-	// The lock went with it: another replica takes it.
-	unlock, _, ok, err = locker.TryLockChecked(ctx, vault)
-	require.NoError(t, err)
-	require.True(t, ok)
+	// The lock went with it: another replica takes it. Postgres tells the client
+	// before it releases the dead session's locks, so this can take a moment.
+	require.Eventually(t, func() bool {
+		unlock, _, ok, err = locker.TryLockChecked(ctx, vault)
+		return err == nil && ok
+	}, 5*time.Second, 10*time.Millisecond)
 	unlock()
 }
 

@@ -383,6 +383,11 @@ func testTodayLastMemory(t *testing.T, v env) {
 	now := time.Now()
 	v.memory(u, "Kept\nsecond line", now.Add(-time.Hour), mem{})
 	v.memory(u, "Rejected", now, mem{state: "rejected"})
+	brief := v.memory(u, "This morning's brief", now, mem{origin: "skill"})
+	file := uuid.New()
+	v.exec(`INSERT INTO vault_files (id, tenant_id, path, content_type, size_bytes, sha256, created_at, updated_at)
+		VALUES ($1, $2, 'memos/2026-12-16/daily-brief.md', 'text/markdown', 1, 'x', now(), now())`, file, u)
+	v.exec(`UPDATE memories SET source_vault_file_id = $2 WHERE id = $1`, brief, file)
 	require.Equal(t, "Kept", decode[today](t, v.get(u, "/v1/me/today")).LastMemory.Title)
 }
 

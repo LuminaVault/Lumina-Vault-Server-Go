@@ -104,9 +104,16 @@ var BrainGraphByUser = Policy{Name: "brainGraphByUser", Max: 30, Window: 60 * ti
 // IP. `me` and /v1/me/suggestions share it.
 var MeTodayByUser = Policy{Name: "meTodayByUser", Max: 60, Window: 60 * time.Second}
 
-// VaultUploadByUser is RateLimitPolicy.vaultUploadByUser: 30 per 60 s, keyed by
-// user or IP, on every route of the /v1/vault/files group.
-var VaultUploadByUser = Policy{Name: "vaultUploadByUser", Max: 30, Window: 60 * time.Second}
+// VaultUploadByUser limits the writes of the /v1/vault/files group (upload, save,
+// move, delete): 120 per 60 s, keyed by user or IP. Swift had 30 for reads and
+// writes together. The web editor saves 1.5 s after each pause in typing, which
+// alone can pass 30, and importing a folder of images is one upload each.
+var VaultUploadByUser = Policy{Name: "vaultUploadByUser", Max: 120, Window: 60 * time.Second}
+
+// VaultReadByUser limits the reads of the /v1/vault/files group (list, read a
+// file): 600 per 60 s, keyed by user or IP. A note reads one file per image in
+// it, and must not spend the budget that saves the note. Go only.
+var VaultReadByUser = Policy{Name: "vaultReadByUser", Max: 600, Window: 60 * time.Second}
 
 // VaultExportByUser is RateLimitPolicy.vaultExportByUser: 3 per 300 s on the
 // standard tier scale, keyed by user or IP.

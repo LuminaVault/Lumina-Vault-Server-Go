@@ -147,13 +147,15 @@ func (m *Module) Files() *Files { return m.files }
 func (m *Module) Register(r httpserver.Router, _ echo.MiddlewareFunc) {
 	idem := idempotency.New(m.pool, idempotency.Options{})
 	uploadLimit := ratelimit.Middleware(m.limits, ratelimit.VaultUploadByUser, ratelimit.UserOrIPKey)
+	readLimit := ratelimit.Middleware(m.limits, ratelimit.VaultReadByUser, ratelimit.UserOrIPKey)
 	exportLimit := ratelimit.TieredMiddleware(m.limits, ratelimit.VaultExportByUser, ratelimit.UserOrIPKey, m.tier)
 
 	files := []echo.MiddlewareFunc{m.identify, idem, uploadLimit}
+	reads := []echo.MiddlewareFunc{m.identify, idem, readLimit}
 	r.POST(filesPath, m.upload, files...)
-	r.GET(filesPath, m.list, files...)
+	r.GET(filesPath, m.list, reads...)
 	r.POST(filesPath+"/move", m.move, files...)
-	r.GET(filesPath+"/*", m.read, files...)
+	r.GET(filesPath+"/*", m.read, reads...)
 	r.DELETE(filesPath+"/*", m.delete, files...)
 	r.PUT(filesPath+"/*", m.replace, files...)
 	// Hummingbird's trie picks the constant "move" over "**", and that node has

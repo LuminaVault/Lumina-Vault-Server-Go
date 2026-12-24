@@ -18,6 +18,7 @@ func TestKindParse(t *testing.T) {
 		"  nomic  ":   KindNomic,
 		"hermesLocal": KindHermesLocal, "hermes_local": KindHermesLocal, "hermes-local": KindHermesLocal, "local": KindHermesLocal, "localhermes": KindHermesLocal,
 		"deterministic": KindDeterministic, "stub": KindDeterministic, "dev": KindDeterministic,
+		"off": KindOff, "OFF": KindOff, "none": KindOff, "disabled": KindOff,
 	} {
 		got, ok := ParseKind(raw)
 		require.True(t, ok, raw)

@@ -5,6 +5,7 @@ package memoryagent
 
 import (
 	"context"
+	"lumina/internal/chunkindex"
 	"lumina/internal/embedding"
 	"lumina/internal/ids"
 	"lumina/internal/memorystore"
@@ -24,8 +25,10 @@ import (
 
 func memoService(pool *pgxpool.Pool, root string, transport *scriptedTransport) *MemoService {
 	paths := vaultpaths.Paths{Root: filepath.Join(root, "vault")}
+	memories := memorystore.New(pool, nil)
 	return NewMemoService(MemoOptions{
-		Transport: transport, Memories: memorystore.New(pool, nil), Embeddings: embedding.Deterministic{},
+		Transport: transport, Memories: memories, Embeddings: embedding.Deterministic{},
+		Notes: chunkindex.NewGeneratedNotes(memories, chunkindex.NewIndexer(chunkindex.NewChunkRepository(pool), embedding.Deterministic{}, nil)),
 		Paths: paths, Store: vaultfiles.NewStore(pool, paths), DefaultModel: "test-model",
 	})
 }
@@ -88,6 +91,15 @@ Does this hold on weekends?`),
 	_, err = os.Stat(onDisk)
 	require.NoError(t, err)
 	assert.Equal(t, "text/markdown", vaultFileRows(t, pool, tenant)[*result.Path])
+
+	// The memo is searchable, and the next memo does not take it as a source.
+	var chunks int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM memory_chunks WHERE tenant_id = $1 AND source_path = $2`, tenant, *result.Path).Scan(&chunks))
+	assert.Positive(t, chunks)
+	again := &scriptedTransport{steps: []step{toolStep("session_search", `{"query":"drinks tea energy intent","limit":20}`), plainStep("## Summary\nTea.")}}
+	second, err := memoService(pool, root, again).Generate(ctx, tenant, "memo-test", "", "tea", nil, false)
+	require.NoError(t, err)
+	assert.Len(t, second.SourceIDs, 2, "only the two memories the user has")
 }
 
 func TestMemoDryRunDoesNotPersist(t *testing.T) {

@@ -81,6 +81,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -301,7 +302,8 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 				entitlement.PlatformFundedMiddleware(pool, entitlement.Chat, enforcement), limits,
 				tts.Config{BaseURL: cfg.TTSBaseURL, DefaultModel: cfg.TTSDefaultModel}))
 		}
-		deps.Modules = append(deps.Modules, calendarModules(pool, cfg, identify, limits, embeddings, analytics)...)
+		google := googleGrant(pool, cfg)
+		deps.Modules = append(deps.Modules, calendarModules(pool, cfg, google, identify, limits, embeddings, analytics)...)
 		if m := news.New(pool, cfg, identify, limits); m != nil { // nil without LV_SECRET_MASTER_KEY, as in Swift
 			deps.Modules = append(deps.Modules, m)
 		}
@@ -370,6 +372,13 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 			todos.New(pool, paths, todos.Options{Disk: disk, Memories: memories, Embeddings: embeddings}),
 			captureModule(pool, cfg, box, limits, links, analytics),
 		)
+		// The weekly Drive backup: unmounted and no River client unless
+		// DRIVE_BACKUP_ENABLED. Its stop runs before the pool closes.
+		backupMod, stopBackup := driveBackup(ctx, pool, cfg, google, vaultMod)
+		defer stopBackup()
+		if backupMod != nil {
+			deps.Modules = append(deps.Modules, backupMod)
+		}
 		var wf *workflows.Module
 		if workflows.Enabled(cfg.CerberusStudioEnabled) {
 			wf = workflowsModule(pool, cfg, box, identify, limits)
@@ -411,7 +420,7 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 		if syncMod != nil {
 			deps.Modules = append(deps.Modules, syncMod)
 		}
-		deps.Modules = append(deps.Modules, agent.mcpModule(deviceRPC))
+		deps.Modules = append(deps.Modules, agent.mcpModules(deviceRPC)...)
 		deps.Modules = append(deps.Modules, agent.routerModules()...)
 		deps.Modules = append(deps.Modules, agent.chatModules(links, enrichment, analytics)...)
 		skillsMod := agent.skillsModule(deviceRPC)
@@ -456,7 +465,11 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 		HidePort:        true,
 		GracefulTimeout: 10 * time.Second,
 	}
-	slog.Info("listening", "address", sc.Address)
+	// gomaxprocs is what the runtime took from the container's CPU limit. The two
+	// variables are logged because either can override it.
+	procs := runtime.GOMAXPROCS(0) //nolint:forbidigo // 0 reads the value, it sets nothing
+	slog.Info("listening", "address", sc.Address,
+		"gomaxprocs", procs, "gomaxprocs_env", os.Getenv("GOMAXPROCS"), "godebug_env", os.Getenv("GODEBUG"))
 	if err := sc.Start(ctx, httpserver.Handler(cfg, e)); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
@@ -561,9 +574,6 @@ func startAchievementSink(ctx context.Context, pool *pgxpool.Pool, cfg config.Co
 	}
 }
 
-// calendarModules builds calendar and mail, which share the Google grant and
-// flip together. Without a usable LV_SECRET_MASTER_KEY there is no Google side:
-// Swift then registers only /v1/calendar/sync and the brief.
 // voiceConfig maps the env onto the transcribe.* reads.
 func voiceConfig(cfg config.Config) voice.Config {
 	return voice.Config{
@@ -685,14 +695,23 @@ func selfImprovementJob(m *selfimprovement.Module, cfg config.Config) (jobs.Job,
 	}).Job(), true
 }
 
-func calendarModules(pool *pgxpool.Pool, cfg config.Config, identify echo.MiddlewareFunc, limits *ratelimit.Store, embeddings embedding.Service, analytics *posthog.Client) []httpserver.Module {
-	var google *calendar.Google
-	if box, err := secretbox.New(cfg.LVSecretMasterKey); err == nil {
-		google = calendar.NewGoogle(pool, calendar.GoogleOptions{
-			Box: box, ClientID: cfg.GoogleCalendarClientID, ClientSecret: cfg.GoogleCalendarClientSecret,
-			RedirectURI: cfg.GoogleCalendarRedirectURI, WebReturnOrigins: cfg.CORSAllowedOrigins,
-		})
+// googleGrant is the Google side that calendar, mail and the Drive backup
+// share. It is nil without a usable LV_SECRET_MASTER_KEY.
+func googleGrant(pool *pgxpool.Pool, cfg config.Config) *calendar.Google {
+	box, err := secretbox.New(cfg.LVSecretMasterKey)
+	if err != nil {
+		return nil
 	}
+	return calendar.NewGoogle(pool, calendar.GoogleOptions{
+		Box: box, ClientID: cfg.GoogleCalendarClientID, ClientSecret: cfg.GoogleCalendarClientSecret,
+		RedirectURI: cfg.GoogleCalendarRedirectURI, WebReturnOrigins: cfg.CORSAllowedOrigins,
+	})
+}
+
+// calendarModules builds calendar and mail, which share the Google grant and
+// flip together. With a nil google Swift registers only /v1/calendar/sync and
+// the brief.
+func calendarModules(pool *pgxpool.Pool, cfg config.Config, google *calendar.Google, identify echo.MiddlewareFunc, limits *ratelimit.Store, embeddings embedding.Service, analytics *posthog.Client) []httpserver.Module {
 	return []httpserver.Module{
 		calendar.New(pool, identify, limits, calendar.Options{
 			Google:      google,

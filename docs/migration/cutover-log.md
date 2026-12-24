@@ -2561,3 +2561,39 @@ Deliberate changes from Swift, made after the archive (`docs/post-archive-backlo
   of the tenant", "sign-ins start families and rotation keeps them".
 - Register keeps answering 409 for a taken email or username (owner decision 2026-11-18): the enumeration is
   accepted, no change.
+
+### `/v1/router/dashboard` is served
+
+- Owner decision 2026-12-16. Swift answered 500 on every call (it decoded a numeric `SUM` into `Int64`), and Go kept
+  that behind `Options.FixDashboard`. The web router page could not load, and iOS hid its routing sections. The app now
+  sets the option.
+- Tests: `TestRouterDashboardIsServed` (`cmd/App`), `TestDashboardSumsThisMonthAndCarriesTheDefaultBudget`
+  (`internal/modules/llmrouter`). Parity: `llm-router/06-dashboard` drops its three dashboard
+  steps and `08-smoke` its one.
+
+### A managed turn off Auto releases its budget reservation
+
+- Owner decision 2026-12-19. The routed stream asks Cerberus for a decision, and Cerberus reserves the predicted cost
+  against the tenant's month. Only managed Auto got a route that settled it. Every other decision ran on the gateway
+  fallback and left the reservation in `router_monthly_usage` until month end, so each such turn used up the hard budget
+  for nothing. Swift does the same; Go now releases it.
+- Test: `TestManagedTurnOffAutoReleasesItsReservation` (`internal/llm`). Parity snapshots no `router_monthly_usage`.
+### EMBEDDING_PROVIDER=off
+
+Owner decision 2026-12-19: no paid embedding provider for now; pgvector stays, and embeddings may be off. Swift had no "off": an unknown value, and Go's until now, falls back to deterministic hash vectors, which would be stored in the real columns. `off` (also `none`, `disabled`) calls no provider, not even a fallback; writes store a NULL embedding and queries run lexically, without the degradation warning. Re-embed and heal never run under off. The four direct callers (`apple` photo index, `calendar` meeting brief, the `skills` photo search tool, the `workers` memory index) store no vector or find nothing instead of failing. Tests: `TestOffEmbedsNothingAndDegradesQuietly`, `TestKindParse`, `TestJ2JobsFollowSwiftStartConditions`, `MemoryIndexWithEmbeddingsOff`. Parity never sets off.
+
+### A question finds the note without embeddings
+
+With embeddings off, search is by words, and `websearch_to_tsquery` wants every word in one note. Swift does the same, there only during an outage. So "What does my zebralamp note say?" found nothing, because the note does not hold "say", and an earlier answer that repeated the question hid the note. When no note of the user's holds every word, both arms now search for any of them (`AnyWordSearch`). A word weighs by how rare it is in the vault, cubed, so a name outweighs many common words. A hit whose rarest word weighs under 0.4 of the best one's is dropped, asking words ("remind", "note", "say") count half, and earlier model answers come last. A quoted phrase or a `-word` stays exact. The vector path is unchanged, and so is the calendar brief's own query. Tests: `NaturalQuestionsFindNotes`, `NaturalQuestionInASmallVault`, `AskingWordsDoNotOutvoteTheName`, `AskingWordCanBeTheSubject`, `CommonTopicSurvivesARareWord`, `AnyWordSearchCountsOneHit`, `AnyWordSearchRanksAndFilters` (`internal/memorystore`), `NaturalQuestionCitesTheNote`, `RareNameBeatsManyCommonWords`, `AnyWordChunksKeepTheirScope` (`internal/chunkindex`). Parity always embeds, so it never reaches this.
+
+### A managed turn with Anthropic in front streams through the transport
+
+Owner decision 2026-12-19: Lumina's AI runs on Anthropic, with no Hermes and no OpenRouter in production. Swift, and Go until now, removed the Anthropic route from a managed streamed turn (`RemovingManagedTrialRoute`) and sent the turn to the Hermes gateway, which production no longer runs, so every streamed managed turn outside the free lane failed. `managedPlan` now hands a decision with Anthropic in front (`ManagedTrialPrepended`, or Anthropic as Cerberus's own primary) to the transport, as the free lane already does, and the transport settles its reservation. Test: `TestManagedTurnWithAnthropicInFrontStreamsDirect`. Parity runs without `ANTHROPIC_FIRST`, so its streams are unchanged.
+
+### Export v2: everything the user owns
+
+Owner decision 2026-12-21: a user can leave Lumina with all their data. `GET /v1/vault/export` now starts with a `README.md` (`export_version: 2`), writes every user-facing memory field in `memories.json` (kind, review state and schedule, space, origin and model, source file, place and coordinates, updated_at; nil, empty, zero and false left out; embedding, ranking counters and graph layout stay out), and adds `conversations/` and `agent-rooms/`, one markdown file each, with JSON-quoted front matter. Only user/assistant turns and human/agent room messages are written: system prompts and tool calls stay out. A turn and its reply that share a timestamp keep the user's first. `since` keeps a whole chat that has any message at or after it. Swift's archive has none of this, so the harness now applies `ignore` to a `zip: true` body (`normalize.Blank`), and `vault/08-export` and the export step of `vault/12-team` ignore `$.entries` and `$.size`; status, headers and rate limits are still compared. Tests: `TestVaultExport`, `TestEncodeExportMemory`, `TestExportSlug`, `TestChatEntryName`, `TestExportReadme`, `TestBlankZipBody`.
+
+### Reading chats no longer costs a message
+
+Swift counts every chat request on `conversationByUser`: the inbox, the list, opening a conversation, creating one and sending. It is 30 a minute, scaled by plan, so 10 on the lowest. The web app reads the inbox on every page, and on 2026-12-23 a message in production was refused as request 11 after ten of those. The reads (`GET /v1/chat/inbox`, `/v1/conversations`, `/v1/conversations/:id` and its `/traces`) now count on `conversationReadByUser`, 120 a minute for every plan, as `vaultReadByUser` does for files. What can start a model call or write keeps its limit. Tests: `TestReadingChatsLeavesTheSendBudgetAlone`, `TestReadingChatsHasALimitOfItsOwn` (`internal/modules/chat`). No parity scenario reaches either limit.

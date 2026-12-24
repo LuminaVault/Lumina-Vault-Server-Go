@@ -173,6 +173,9 @@ type SearchOptions struct {
 	SpaceID *uuid.UUID
 	// SkipHitCount is Swift's countHits: false, for lookups that are not recall.
 	SkipHitCount bool
+	// SkipGenerated leaves out the memories of files the server wrote (briefs, job
+	// results, memos), so a skill or memo does not build on its own old output.
+	SkipGenerated bool
 }
 
 type searchRow struct {
@@ -200,9 +203,10 @@ func (r *Repository) SemanticSearch(ctx context.Context, tenant uuid.UUID, query
 		  AND ($3::uuid IS NULL OR space_id = $3)
 		  AND embedding IS NOT NULL
 		  AND review_state <> $4
+		  AND NOT ($6 AND origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
 		ORDER BY distance ASC
 		LIMIT $5`,
-		VectorArg(queryEmbedding), tenant, opts.SpaceID, ReviewRejected, max(limit, limit*3))
+		VectorArg(queryEmbedding), tenant, opts.SpaceID, ReviewRejected, max(limit, limit*3), opts.SkipGenerated)
 	if err != nil {
 		return nil, fmt.Errorf("memorystore: semantic search: %w", err)
 	}
@@ -230,9 +234,10 @@ func (r *Repository) LexicalSearch(ctx context.Context, tenant uuid.UUID, query 
 		  AND ($3::uuid IS NULL OR m.space_id = $3)
 		  AND m.review_state <> $4
 		  AND m.content_tsv @@ tsq.query
+		  AND NOT ($6 AND m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 		ORDER BY ts_rank_cd(m.content_tsv, tsq.query) DESC, m.created_at DESC
 		LIMIT $5`,
-		query, tenant, opts.SpaceID, ReviewRejected, max(limit, limit*3))
+		query, tenant, opts.SpaceID, ReviewRejected, max(limit, limit*3), opts.SkipGenerated)
 	if err != nil {
 		return nil, fmt.Errorf("memorystore: lexical search: %w", err)
 	}
@@ -247,7 +252,7 @@ func (r *Repository) LexicalSearch(ctx context.Context, tenant uuid.UUID, query 
 // (embedding.EmbedForQuery returned nil).
 func (r *Repository) SearchDocuments(ctx context.Context, tenant uuid.UUID, query string, queryEmbedding []float32, limit int, opts SearchOptions) ([]SearchResult, error) {
 	if queryEmbedding == nil {
-		return r.LexicalSearch(ctx, tenant, query, limit, opts)
+		return r.searchWords(ctx, tenant, query, limit, opts)
 	}
 	return r.SemanticSearch(ctx, tenant, queryEmbedding, limit, opts)
 }
@@ -278,17 +283,6 @@ func collectSearchRows(rows pgx.Rows) ([]searchRow, error) {
 // search.
 func (r *Repository) finishSearch(ctx context.Context, rows []searchRow, limit int, opts SearchOptions) []SearchResult {
 	selected := balanced(rows, limit)
-	if !opts.SkipHitCount && len(selected) > 0 {
-		ids := make([]uuid.UUID, len(selected))
-		for i, row := range selected {
-			ids[i] = row.id
-		}
-		if r.hits != nil {
-			r.hits.Enqueue(ids)
-		} else {
-			_ = BumpQueryHits(ctx, r.pool, ids)
-		}
-	}
 	out := make([]SearchResult, len(selected))
 	for i, row := range selected {
 		out[i] = SearchResult{
@@ -303,7 +297,27 @@ func (r *Repository) finishSearch(ctx context.Context, rows []searchRow, limit i
 			LexicalScore: row.lexicalScore,
 		}
 	}
+	if !opts.SkipHitCount {
+		r.CountHits(ctx, out)
+	}
 	return out
+}
+
+// CountHits bumps the hit count of each result, for a caller that searched with
+// SkipHitCount until it knew which results it would use.
+func (r *Repository) CountHits(ctx context.Context, hits []SearchResult) {
+	if len(hits) == 0 {
+		return
+	}
+	ids := make([]uuid.UUID, len(hits))
+	for i, hit := range hits {
+		ids[i] = hit.ID
+	}
+	if r.hits != nil {
+		r.hits.Enqueue(ids)
+	} else {
+		_ = BumpQueryHits(ctx, r.pool, ids)
+	}
 }
 
 // balanced prefers direct memories while still admitting prior model answers. The
@@ -623,6 +637,23 @@ func (r *Repository) IDBySourceVaultFileID(ctx context.Context, tenant, sourceVa
 	}
 	if err != nil {
 		return nil, err
+	}
+	return &id, nil
+}
+
+// NoteIDByVaultFile is the memory holding a vault file's own text. The compile job
+// files the facts it derives under the same source file; those are not it.
+func (r *Repository) NoteIDByVaultFile(ctx context.Context, tenant, file uuid.UUID) (*uuid.UUID, error) {
+	var id uuid.UUID
+	err := r.pool.QueryRow(ctx, `
+		SELECT id FROM memories
+		WHERE tenant_id = $1 AND source_vault_file_id = $2 AND origin_kind <> $3
+		ORDER BY created_at, id LIMIT 1`, tenant, file, SourceKnowledgeCompile).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("memorystore: note by vault file: %w", err)
 	}
 	return &id, nil
 }

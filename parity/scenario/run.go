@@ -170,7 +170,9 @@ func runStep(ctx context.Context, sc Scenario, st Step, t Target, client *http.C
 		if st.Binary {
 			body = binaryBody(raw)
 		} else if st.Zip && resp.StatusCode == http.StatusOK {
-			body = zipBody(raw, norm)
+			if body, err = normalize.Blank(zipBody(raw, norm), ignore); err != nil {
+				return res, err
+			}
 		} else if body, err = norm.Body(raw, ignore); err != nil {
 			return res, err
 		}

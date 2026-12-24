@@ -3486,6 +3486,126 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '502': { description: 'Hermes gateway error (`hermes_runs_upstream_error`).' }
 
+  /v1/me/backup/drive:
+    get:
+      tags: [Me]
+      operationId: driveBackupGet
+      x-lv-module: backup
+      summary: Google Drive backup settings and the last run.
+      description: |
+        The routes under `/v1/me/backup/drive` exist only when the Drive
+        backup is on (`DRIVE_BACKUP_ENABLED`) and the server has a master key;
+        otherwise they are a 404.
+      security: [{ bearerJWT: [] }]
+      responses:
+        '200':
+          description: Current state. A user who never set it up is off, every 7 days.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DriveBackupStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [Me]
+      operationId: driveBackupPut
+      x-lv-module: backup
+      summary: Turn the scheduled backup on or off and pick its interval.
+      security: [{ bearerJWT: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DriveBackupSettingsRequest' }
+      responses:
+        '200':
+          description: Updated state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DriveBackupStatus' }
+        '400':
+          description: '`intervalDays` is not 1, 7 or 30, or a field is missing.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    delete:
+      tags: [Me]
+      operationId: driveBackupDelete
+      x-lv-module: backup
+      summary: Stop backing up and disconnect Google Drive.
+      description: |
+        Turns the schedule off, then drops the `drive.file` scope. A Google
+        grant that also serves Calendar or Gmail keeps them; one that only
+        served Drive is revoked. Files already in Drive stay there.
+        The last run is forgotten, so the status shows none until the next.
+      security: [{ bearerJWT: [] }]
+      responses:
+        '204': { description: Disconnected. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/me/backup/drive/connect:
+    post:
+      tags: [Me]
+      operationId: driveBackupConnect
+      x-lv-module: backup
+      summary: Begin "Connect Google Drive".
+      description: |
+        Returns Google's consent URL asking for `drive.file`, so Lumina sees
+        only the files it creates. Google redirects to
+        `/v1/calendar/oauth/callback`, which 303s to
+        `luminavault://oauth/google-drive?status=ok` (iOS) or to `returnTo`
+        with `status=ok|error&reason=…` (web).
+
+        Calendar, Gmail and Drive share one Google account per user. If the
+        person picks another account than the one connected, nothing changes
+        and the redirect says `status=error&reason=account_mismatch`. The
+        Calendar and Gmail connects answer the same while Drive is connected.
+        To back up to another account, disconnect Drive first
+        (`DELETE /v1/me/backup/drive`, which also forgets the last backup),
+        and Calendar and Gmail too if they are connected, then connect again.
+      security: [{ bearerJWT: [] }]
+      parameters:
+        - in: query
+          name: returnTo
+          required: false
+          description: Web only. Absolute URL on an allowed web origin.
+          schema: { type: string, format: uri }
+      responses:
+        '200':
+          description: Consent URL to open.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CalendarConnectStartResponse' }
+        '400': { description: '`returnTo` is not on an allowed web origin.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503':
+          description: Google OAuth not configured on this server.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /v1/me/backup/drive/run:
+    post:
+      tags: [Me]
+      operationId: driveBackupRun
+      x-lv-module: backup
+      summary: Back up now.
+      description: Works whether or not the schedule is on.
+      security: [{ bearerJWT: [] }]
+      responses:
+        '202':
+          description: |
+            `queued` is false when a run asked for or scheduled within the
+            hour already covers this one.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DriveBackupRunResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: Google Drive is not connected, or needs to be reconnected.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
   /v1/me/improvement:
     get:
       tags: [Self Improvement]
@@ -4809,6 +4929,101 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /v1/oauth/requests/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        description: The `request` the consent page was opened with, unchanged. The cookie's path is case sensitive.
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Me]
+      operationId: mcpOAuthRequest
+      x-lv-module: mcpoauth
+      summary: What an app asks for, for the web app's consent page.
+      description: |
+        Only when MCP OAuth sign-in is on (`MCP_OAUTH_ENABLED`,
+        docs/mcp-oauth.md); otherwise these three routes are a 404 with an
+        empty body.
+
+        `GET /oauth/authorize` sends the browser to
+        `<web app>/oauth/consent?request=<id>` and sets the HttpOnly cookie
+        `lv_oauth` on this API's host, scoped to this request's path. Call
+        all three routes with credentials, or they answer 403
+        `oauth_request_wrong_browser`. The first account to open a request
+        is the only one that may answer it. A request lives 10 minutes and
+        is answered once.
+      security: [{ bearerJWT: [] }]
+      responses:
+        '200':
+          description: The request, still waiting for an answer.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpOAuthRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/McpOAuthRequestNotYours' }
+        '404': { $ref: '#/components/responses/McpOAuthRequestExpired' }
+
+  /v1/oauth/requests/{id}/approve:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        description: The `request` the consent page was opened with, unchanged. The cookie's path is case sensitive.
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Me]
+      operationId: mcpOAuthApprove
+      x-lv-module: mcpoauth
+      summary: Connect the app, with the grants the user chose.
+      description: |
+        The app becomes an agent connection, listed and revoked under
+        `/v1/me/agent-connections`. Every grant left out is off. Send the
+        browser to `redirectTo` at once: the code in it lasts one minute.
+      security: [{ bearerJWT: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/McpOAuthApproval' }
+      responses:
+        '200':
+          description: Where to send the browser.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpOAuthAnswer' }
+        '400':
+          description: "`name_too_long`, `invalid_access` or `invalid_connected_app`. The request is still open."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/McpOAuthRequestNotYours' }
+        '404': { $ref: '#/components/responses/McpOAuthRequestExpired' }
+
+  /v1/oauth/requests/{id}/deny:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        description: The `request` the consent page was opened with, unchanged. The cookie's path is case sensitive.
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Me]
+      operationId: mcpOAuthDeny
+      x-lv-module: mcpoauth
+      summary: Refuse the app.
+      security: [{ bearerJWT: [] }]
+      responses:
+        '200':
+          description: Where to send the browser.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpOAuthAnswer' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/McpOAuthRequestNotYours' }
+        '404': { $ref: '#/components/responses/McpOAuthRequestExpired' }
 
   /v1/me/connections:
     get:
@@ -9750,6 +9965,9 @@ paths:
         A web client passes `returnTo`, the page to land back on. It must be
         on the server's `cors.allowedOrigins`; the callback then redirects
         there with `status=ok` or `status=error&reason=…` appended.
+
+        `reason=account_mismatch`: Google Drive is connected with another
+        account (see `/v1/me/backup/drive/connect`).
       parameters:
         - in: query
           name: returnTo
@@ -9813,6 +10031,9 @@ paths:
         and extended. Google redirects to `/v1/calendar/oauth/callback`, which
         303s to `luminavault://oauth/google-gmail?status=ok` (iOS) or to
         `returnTo` with `status=ok|error&reason=…` (web).
+
+        `reason=account_mismatch`: Google Drive is connected with another
+        account (see `/v1/me/backup/drive/connect`).
 
         Gmail is a Google restricted scope: until the OAuth app passes
         Google's verification only test users on the consent screen can
@@ -11396,6 +11617,16 @@ components:
       schema: { type: string }
 
   responses:
+    McpOAuthRequestNotYours:
+      description: "`oauth_request_wrong_browser` or `oauth_request_wrong_account`."
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    McpOAuthRequestExpired:
+      description: "`oauth_request_expired`: expired, answered already, or never existed."
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     GitHubSyncFailure:
       description: A GitHub sync error; `error.code` says which.
       content:
@@ -13800,6 +14031,60 @@ components:
           description: Refresh token rejected — client should prompt reconnect.
         accountEmail: { type: string }
         lastSyncedAt: { type: string, format: date-time }
+
+    DriveBackupStatus:
+      type: object
+      required: [enabled, intervalDays, connected, needsReauth]
+      properties:
+        enabled: { type: boolean, description: The scheduled backup is on. }
+        intervalDays: { $ref: '#/components/schemas/DriveBackupIntervalDays' }
+        connected:
+          type: boolean
+          description: The Google grant is live and includes drive.file.
+        needsReauth:
+          type: boolean
+          description: |
+            Google rejected the refresh token. Offer a reconnect when this is
+            true or `lastStatus` is `needs_reauth`: either can be so without
+            the other.
+        accountEmail: { type: string }
+        lastRunAt:
+          type: string
+          format: date-time
+          description: The last run, whatever came of it.
+        lastStatus:
+          type: string
+          enum: [ok, needs_reauth, not_connected, quota, too_large, failed]
+          description: |
+            How the last run ended. It can be `needs_reauth` while
+            `needsReauth` is false: Drive answered 401 to a token Google had
+            not rejected. Offer a reconnect then too.
+        lastOkAt:
+          type: string
+          format: date-time
+          description: The last successful backup. A failed run keeps it.
+        lastBytes:
+          type: integer
+          format: int64
+          description: Size of the last successful backup, the one at `lastOkAt`.
+
+    DriveBackupIntervalDays:
+      type: integer
+      enum: [1, 7, 30]
+      description: Days between scheduled backups.
+
+    DriveBackupSettingsRequest:
+      type: object
+      required: [enabled, intervalDays]
+      properties:
+        enabled: { type: boolean }
+        intervalDays: { $ref: '#/components/schemas/DriveBackupIntervalDays' }
+
+    DriveBackupRunResponse:
+      type: object
+      required: [queued]
+      properties:
+        queued: { type: boolean }
 
     CalendarConnectStartResponse:
       type: object
@@ -16404,6 +16689,42 @@ components:
         allowPersonalData: { type: boolean }
         access: { $ref: '#/components/schemas/AgentConnectionAccess' }
 
+    McpOAuthRequest:
+      type: object
+      required: [id, clientName, redirectHost, expiresAt, connectedApps]
+      properties:
+        id: { type: string, format: uuid }
+        clientName:
+          type: string
+          description: The name the app gave itself. Anyone can claim any name, so show `redirectHost` with it.
+        redirectHost: { type: string, description: The host the answer is sent to., example: chatgpt.com }
+        expiresAt: { type: string, format: date-time }
+        connectedApps:
+          type: array
+          description: Apps that can be granted. Empty when connected apps are off.
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
+
+    McpOAuthApproval:
+      type: object
+      properties:
+        name: { type: string, maxLength: 60, description: The connection's name in Settings. Defaults to the app's. }
+        access: { $ref: '#/components/schemas/AgentConnectionAccess' }
+        allowPersonalData: { type: boolean, default: false }
+        connectedAppGrants:
+          type: array
+          items: { type: string }
+
+    McpOAuthAnswer:
+      type: object
+      required: [redirectTo]
+      properties:
+        redirectTo: { type: string, format: uri }
+
     AgentConnectionSetupDTO:
       type: object
       required: [kind, url, token, configLabel, configLang, config, prompt]
@@ -18519,7 +18840,9 @@ components:
           items: { $ref: '#/components/schemas/VaultFileDTO' }
         limit: { type: integer }
         # Keyset cursor: pass back as `?before=` for the next page. Absent or
-        # null means the listing is exhausted.
+        # null means the listing is exhausted. It holds whole seconds, so a page
+        # with a cursor also has every file of its last second: it can be longer
+        # than `limit`, and no file falls between two pages.
         nextBefore: { type: string, format: date-time, nullable: true }
 
     VaultUploadResponse:

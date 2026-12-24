@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"lumina/internal/apns"
+	"lumina/internal/chunkindex"
 	"lumina/internal/devicetools"
 	"lumina/internal/embedding"
 	"lumina/internal/ids"
@@ -52,6 +53,7 @@ type Runner struct {
 	device     *devicetools.Tools
 	google     *calendar.Google
 	brief      BriefComposer
+	notes      *chunkindex.GeneratedNotes
 	http       *http.Client
 	guard      capGuard
 	log        *slog.Logger
@@ -82,8 +84,10 @@ type RunnerOptions struct {
 	Device       *devicetools.Tools
 	Google       *calendar.Google
 	Brief        BriefComposer
-	HTTP         *http.Client
-	Log          *slog.Logger
+	// Notes makes the files a run writes searchable; nil only saves them.
+	Notes *chunkindex.GeneratedNotes
+	HTTP  *http.Client
+	Log   *slog.Logger
 }
 
 // NewRunner builds a Runner.
@@ -97,7 +101,7 @@ func NewRunner(pool *pgxpool.Pool, opt RunnerOptions) *Runner {
 	return &Runner{
 		pool: pool, transport: opt.Transport, model: opt.DefaultModel, paths: opt.Paths, memories: opt.Memories,
 		embeddings: opt.Embeddings, push: opt.APNS, meter: opt.Meter, proactive: opt.Proactive, device: opt.Device,
-		google: opt.Google, brief: opt.Brief, http: opt.HTTP, guard: capGuard{pool: pool, now: time.Now}, log: opt.Log, now: time.Now,
+		google: opt.Google, brief: opt.Brief, notes: opt.Notes, http: opt.HTTP, guard: capGuard{pool: pool, now: time.Now}, log: opt.Log, now: time.Now,
 	}
 }
 
@@ -508,7 +512,8 @@ func validateRelativePath(path string) (string, error) {
 }
 
 // persistVaultFile is SkillRunner.persistVaultFile: write the raw file, then
-// update the row at that path (processed_at cleared) or insert one.
+// update the row at that path (processed_at cleared) or insert one. Unlike Swift it
+// then indexes the file for search.
 func (r *Runner) persistVaultFile(ctx context.Context, tenant uuid.UUID, path, content, contentType string, spaceID *uuid.UUID) error {
 	safe, err := validateRelativePath(path)
 	if err != nil {
@@ -537,15 +542,18 @@ func (r *Runner) persistVaultFile(ctx context.Context, tenant uuid.UUID, path, c
 	err = r.pool.QueryRow(ctx, `SELECT id FROM vault_files WHERE tenant_id = $1 AND path = $2 LIMIT 1`, tenant, safe).Scan(&id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
+		id = uuid.New()
 		_, err = r.pool.Exec(ctx, `INSERT INTO vault_files (id, tenant_id, space_id, path, content_type, size_bytes, sha256, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())`, uuid.New(), tenant, spaceID, safe, contentType, len(data), digest)
-		return err
-	case err != nil:
+			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())`, id, tenant, spaceID, safe, contentType, len(data), digest)
+	case err == nil:
+		_, err = r.pool.Exec(ctx, `UPDATE vault_files SET size_bytes = $2, sha256 = $3, content_type = $4, processed_at = NULL,
+			space_id = COALESCE($5, space_id), updated_at = NOW() WHERE id = $1`, id, len(data), digest, contentType, spaceID)
+	}
+	if err != nil {
 		return err
 	}
-	_, err = r.pool.Exec(ctx, `UPDATE vault_files SET size_bytes = $2, sha256 = $3, content_type = $4, processed_at = NULL,
-		space_id = COALESCE($5, space_id), updated_at = NOW() WHERE id = $1`, id, len(data), digest, contentType, spaceID)
-	return err
+	r.notes.IndexBestEffort(ctx, chunkindex.GeneratedNote{Tenant: tenant, FileID: id, SpaceID: spaceID, Path: safe, Content: content})
+	return nil
 }
 
 // persist writes skill_run_log, then skills_state's last_* columns, then files a

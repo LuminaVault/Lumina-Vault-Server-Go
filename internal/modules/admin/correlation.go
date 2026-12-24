@@ -199,7 +199,9 @@ func (s *Correlation) events(ctx context.Context, tenant uuid.UUID, since time.T
 
 func (s *Correlation) memories(ctx context.Context, tenant uuid.UUID, since time.Time) ([]PromptMemory, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT content, created_at
-		FROM memories WHERE tenant_id = $1 AND created_at >= $2 ORDER BY created_at ASC`, tenant, since)
+		FROM memories WHERE tenant_id = $1 AND created_at >= $2
+		  AND NOT (origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
+		ORDER BY created_at ASC`, tenant, since)
 	if err != nil {
 		return nil, err
 	}
