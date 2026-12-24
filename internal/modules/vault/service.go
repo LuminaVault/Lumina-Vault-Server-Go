@@ -96,7 +96,10 @@ func newFiles(store *vaultfiles.Store, memories *memorystore.Repository, paths v
 type WriteInput struct {
 	Vault, Actor uuid.UUID
 	// Path must already be what SanitizePath returns; anything else is a 400.
-	// A path that comes from a client goes through PathFor first.
+	// A path that comes from a client goes through PathFor first. Write puts
+	// it through vaultfiles.ResolvePath: a file stored under another
+	// normalization form of the name is written in place, and a new file is
+	// stored in NFC (WriteResult.Path is the path used).
 	Path string
 	// Data may be empty: the HTTP handlers refuse an empty body themselves.
 	Data []byte
@@ -155,6 +158,11 @@ func (f *Files) Write(ctx context.Context, in WriteInput) (*WriteResult, error) 
 	}
 	if safe != in.Path {
 		return nil, wire.NewError(http.StatusBadRequest, "path is not sanitized")
+	}
+	// The one rule for a new path, whichever caller built it: NFC, unless the
+	// name is already stored in another form.
+	if safe, err = f.store.ResolvePath(ctx, in.Vault, safe); err != nil {
+		return nil, err
 	}
 	ext := vaultfiles.Lowercased(vaultfiles.PathExtension(safe))
 	contentType := in.ContentType
@@ -377,31 +385,36 @@ func (f *Files) writeNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, s
 	return created.ID, nil
 }
 
-// PathFor is the vault path a client means by raw: vaultfiles.CleanPath, so
-// validated and in Unicode NFC. One exception keeps files stored before the
-// NFC rule reachable: when no file is at the NFC path and one is at raw's
-// exact bytes, that older path is the answer. So a name is never stored in a
-// second form beside the first, whichever form a device sends.
+// PathFor is the vault path a client means by raw: vaultfiles.CleanPath
+// validates it in the form sent and in Unicode NFC, then vaultfiles.Spelling
+// picks the file: the row at raw's exact bytes, else the row at the NFC
+// spelling, else a row stored under another normalization form of the name
+// (an NFD name stored before the NFC rule), else the NFC spelling for a new
+// file. So a request acts on the file whose bytes it named when that file
+// exists, and a name is never stored in a second form beside the first.
 func (f *Files) PathFor(ctx context.Context, vault uuid.UUID, raw string) (string, error) {
+	s, err := f.spell(ctx, vault, raw)
+	return s.path, err
+}
+
+// spelling is what PathFor finds for a raw path: the path it answers, the
+// raw path as sent (exact) and in NFC (clean), and whether a row matched.
+type spelling struct {
+	path, exact, clean string
+	found              bool
+}
+
+func (f *Files) spell(ctx context.Context, vault uuid.UUID, raw string) (spelling, error) {
 	clean, err := vaultfiles.CleanPath(raw)
 	if err != nil {
-		return "", err
+		return spelling{}, err
 	}
 	exact, err := vaultfiles.SanitizePath(raw)
-	if err != nil || exact == clean {
-		return clean, err
-	}
-	if row, err := f.store.FindByPath(ctx, vault, clean); err != nil || row != nil {
-		return clean, err
-	}
-	row, err := f.store.FindByPath(ctx, vault, exact)
 	if err != nil {
-		return "", err
+		return spelling{}, err
 	}
-	if row != nil {
-		return exact, nil
-	}
-	return clean, nil
+	path, found, err := f.store.Spelling(ctx, vault, exact, clean)
+	return spelling{path: path, exact: exact, clean: clean, found: found}, err
 }
 
 // Find returns the row of the file at path, or the route's 404.
@@ -442,7 +455,15 @@ func (f *Files) MoveIfMatch(ctx context.Context, vault uuid.UUID, path, newPath,
 		return nil, err
 	}
 	if from == to {
-		return nil, wire.NewError(http.StatusBadRequest, "path and newPath are identical")
+		// newPath is another spelling of the file being moved. Unless it is the
+		// same bytes or the file is already in NFC, the move renames a file
+		// stored before the NFC rule to its NFC spelling.
+		exact, _ := vaultfiles.SanitizePath(newPath) // PathFor validated it
+		clean, _ := vaultfiles.CleanPath(newPath)
+		if exact == from || clean == from {
+			return nil, wire.NewError(http.StatusBadRequest, "path and newPath are identical")
+		}
+		to = clean
 	}
 	if err := f.heldGuard(ctx, vault, to); err != nil {
 		return nil, err

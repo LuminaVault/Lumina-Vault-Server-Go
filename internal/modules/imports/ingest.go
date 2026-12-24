@@ -292,6 +292,12 @@ func (i *Ingest) ingestOne(ctx context.Context, tenant, spaceID uuid.UUID, safe 
 	data := []byte(content)
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
+	// safe is NFC (SlugifySegment). A note an older import stored under
+	// another normalization form of it is that note, not room for a twin.
+	safe, _, err := i.store.Spelling(ctx, tenant, safe, safe)
+	if err != nil {
+		return nil, FileFailed, err
+	}
 	existing, err := i.store.FindByPath(ctx, tenant, safe)
 	if err != nil {
 		return nil, FileFailed, err

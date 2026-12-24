@@ -107,9 +107,8 @@ func SanitizePath(raw string) (string, error) {
 // macOS or iOS from a file name (NFD) are one vault path, not two files that
 // look the same. Both forms must pass SanitizePath.
 //
-// Files stored before this rule may have a path that is not NFC; they are
-// found by their exact bytes (vault.Files falls back to them), and nothing
-// here renames them.
+// Files stored before this rule may have a path that is not NFC; Spelling
+// finds them under either form of the name, and nothing here renames them.
 func CleanPath(raw string) (string, error) {
 	if _, err := SanitizePath(raw); err != nil {
 		return "", err
@@ -284,7 +283,8 @@ func notNameCharacter(r rune) bool {
 // SafeFileName is MultimodalIngestionService.safeFileName: each run of characters
 // that aren't name characters (a space is not one) becomes one "-", the result is cut to 180
 // characters, and "-" is trimmed from both ends. So "---" is empty, and SanitizePath
-// or ValidateContentType refuses what the caller builds from it.
+// or ValidateContentType refuses what the caller builds from it. The result is
+// in Unicode NFC, like every new vault path.
 func SafeFileName(value string) string {
 	var b strings.Builder
 	dashed := false
@@ -297,7 +297,7 @@ func SafeFileName(value string) string {
 			dashed = true
 		}
 	}
-	return strings.Trim(swiftstr.Prefix(b.String(), 180), "-")
+	return norm.NFC.String(strings.Trim(swiftstr.Prefix(b.String(), 180), "-"))
 }
 
 // isWhitespace is CharacterSet.whitespaces as CoreFoundation implements it:

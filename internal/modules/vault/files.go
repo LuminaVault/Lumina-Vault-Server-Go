@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v5"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -134,11 +135,10 @@ func (m *Module) upload(c *echo.Context) error {
 	if rawPath == "" {
 		return wire.NewError(http.StatusBadRequest, "missing required query parameter `path`")
 	}
-	if _, err := vaultfiles.CleanPath(rawPath); err != nil {
-		return err
-	}
-	// The name as sent: PathFor puts it in NFC, unless a file stored before
-	// that rule is at these exact bytes.
+	// Swift's check of the whole path, with its messages, before the Space is
+	// looked up. Its NFC form passes whenever it does (CleanPath; see
+	// vaultfiles.TestNFCKeepsTheSegmentRule), so PathFor below only meets the
+	// basename again.
 	safe, err := vaultfiles.SanitizePath(rawPath)
 	if err != nil {
 		return err
@@ -148,7 +148,9 @@ func (m *Module) upload(c *echo.Context) error {
 		return err
 	}
 	// The client's prefix is ignored: the Space decides the folder, unfiled is
-	// inbox, and only the basename is kept.
+	// inbox, and only the basename is kept, in the spelling sent: PathFor picks
+	// the file stored at those bytes, or under another normalization form of
+	// the name, or else the NFC spelling.
 	safe, err = m.files.PathFor(ctx, tenant, folder+"/"+vaultfiles.LastPathComponent(safe))
 	if err != nil {
 		return err
@@ -297,7 +299,8 @@ func (m *Module) list(c *echo.Context) error {
 		add("space_id = $%d", spaceID)
 	}
 	if q := wire.Query(c, "q"); q != "" {
-		add("path ILIKE $%d", "%"+likeEscaper.Replace(q)+"%")
+		// Paths are stored in NFC, so an NFD query (typed on macOS) finds them.
+		add("path ILIKE $%d", "%"+likeEscaper.Replace(norm.NFC.String(q))+"%")
 	}
 
 	files, err := m.listPage(ctx, where, args, limit)

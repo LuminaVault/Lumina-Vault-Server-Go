@@ -212,7 +212,11 @@ func (s *Store) Restore(ctx context.Context, rawRoot string, e *TrashEntry, acto
 		if err != nil {
 			return nil, err
 		}
-		taken, err := s.FindByPath(ctx, e.TenantID, candidate)
+		// The restored file is a new row, so its path is NFC, and a row under
+		// any normalization form of the name holds it (Spelling): a file
+		// trashed with an NFD name never comes back beside its NFC twin.
+		candidate = NFCPath(candidate)
+		_, taken, err := s.Spelling(ctx, e.TenantID, candidate, candidate)
 		if err != nil {
 			return nil, err
 		}
@@ -220,7 +224,7 @@ func (s *Store) Restore(ctx context.Context, rawRoot string, e *TrashEntry, acto
 		if err != nil {
 			return nil, err
 		}
-		if _, statErr := os.Lstat(resolved); taken == nil && errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := os.Lstat(resolved); !taken && errors.Is(statErr, os.ErrNotExist) {
 			path, target = candidate, resolved
 			break
 		}

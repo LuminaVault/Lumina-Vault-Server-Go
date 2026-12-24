@@ -10,6 +10,7 @@ import (
 	"lumina/internal/wire"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -35,9 +36,56 @@ var errNoVersion = wire.NewError(http.StatusNotFound, "no such version of that f
 func (m *Module) queryPath(c *echo.Context, vault uuid.UUID) (string, error) {
 	raw := wire.Query(c, "path")
 	if raw == "" {
-		return "", wire.NewError(http.StatusBadRequest, "missing required query parameter `path`")
+		return "", errMissingPathQuery
 	}
 	return m.files.PathFor(c.Request().Context(), vault, raw)
+}
+
+var errMissingPathQuery = wire.NewError(http.StatusBadRequest, "missing required query parameter `path`")
+
+// historyPaths is the `path` query parameter as the vault path it names
+// (Files.PathFor), first. When no file has a row under any spelling of the
+// name, the other spellings its history may be under in git follow: the
+// bytes sent, the NFC spelling, and the NFD form a file stored before the NFC
+// rule most likely has. So a deleted NFD file is answered from git under its
+// own spelling, while a live file's history is never read from another
+// file's (both spellings can be stored side by side).
+func (m *Module) historyPaths(c *echo.Context, vault uuid.UUID) ([]string, error) {
+	raw := wire.Query(c, "path")
+	if raw == "" {
+		return nil, errMissingPathQuery
+	}
+	s, err := m.files.spell(c.Request().Context(), vault, raw)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{s.path}
+	if s.found {
+		return out, nil
+	}
+	for _, p := range []string{s.exact, s.clean, vaultfiles.NFDPath(s.clean)} {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// historyGitPath is the first of paths with any history in repo, else the
+// first.
+func historyGitPath(repo *vaultgit.Repo, paths []string) (string, error) {
+	if len(paths) > 1 {
+		for _, p := range paths {
+			versions, err := repo.Log(p, 1, "")
+			if err != nil {
+				return "", err
+			}
+			if len(versions) > 0 {
+				return p, nil
+			}
+		}
+	}
+	return paths[0], nil
 }
 
 func (m *Module) history(c *echo.Context) error {
@@ -45,7 +93,7 @@ func (m *Module) history(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	path, err := m.queryPath(c, a.VaultID)
+	paths, err := m.historyPaths(c, a.VaultID)
 	if err != nil {
 		return err
 	}
@@ -62,6 +110,10 @@ func (m *Module) history(c *echo.Context) error {
 	if errors.Is(err, vaultgit.ErrNoRepo) {
 		return wire.JSON(c, http.StatusOK, out)
 	}
+	if err != nil {
+		return err
+	}
+	path, err := historyGitPath(repo, paths)
 	if err != nil {
 		return err
 	}
@@ -82,8 +134,9 @@ func (m *Module) history(c *echo.Context) error {
 	return wire.JSON(c, http.StatusOK, out)
 }
 
-// versionBytes reads path at the :sha in the URL from tenant's repository.
-func (m *Module) versionBytes(c *echo.Context, tenant uuid.UUID, path string) ([]byte, error) {
+// versionBytes reads the file at the :sha in the URL from tenant's
+// repository, under the first of paths (historyPaths) that commit holds.
+func (m *Module) versionBytes(c *echo.Context, tenant uuid.UUID, paths []string) ([]byte, error) {
 	repo, err := vaultgit.Open(m.paths.Raw(tenant))
 	if errors.Is(err, vaultgit.ErrNoRepo) {
 		return nil, errNoVersion
@@ -91,11 +144,13 @@ func (m *Module) versionBytes(c *echo.Context, tenant uuid.UUID, path string) ([
 	if err != nil {
 		return nil, err
 	}
-	data, err := repo.Blob(c.Param("sha"), path)
-	if errors.Is(err, vaultgit.ErrNotFound) {
-		return nil, errNoVersion
+	for _, p := range paths {
+		data, err := repo.Blob(c.Param("sha"), p)
+		if !errors.Is(err, vaultgit.ErrNotFound) {
+			return data, err
+		}
 	}
-	return data, err
+	return nil, errNoVersion
 }
 
 // contentTypeFor is the file's current type when it still has a row, or one
@@ -122,11 +177,12 @@ func (m *Module) version(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	path, err := m.queryPath(c, a.VaultID)
+	paths, err := m.historyPaths(c, a.VaultID)
 	if err != nil {
 		return err
 	}
-	data, err := m.versionBytes(c, a.VaultID, path)
+	path := paths[0]
+	data, err := m.versionBytes(c, a.VaultID, paths)
 	if err != nil {
 		return err
 	}
@@ -152,11 +208,15 @@ func (m *Module) restoreVersion(c *echo.Context) error {
 	}
 	tenant := a.VaultID
 	ctx := c.Request().Context()
-	path, err := m.queryPath(c, a.VaultID)
+	// The version may be read from another spelling in git (historyPaths); it
+	// is written at the file's own path, or, for a file with no row, at the
+	// NFC spelling a new file gets.
+	paths, err := m.historyPaths(c, a.VaultID)
 	if err != nil {
 		return err
 	}
-	data, err := m.versionBytes(c, tenant, path)
+	path := paths[0]
+	data, err := m.versionBytes(c, tenant, paths)
 	if err != nil {
 		return err
 	}

@@ -21,8 +21,12 @@ func TestRenderTemplate(t *testing.T) {
 
 func TestNoteFileName(t *testing.T) {
 	for in, want := range map[string]string{
-		"Weekly sync!":           "Weekly-sync",
-		"  a / b \\ c  ":         "a-b-c",
+		"Weekly sync!":           "Weekly sync",
+		"  a / b \\ c  ":         "a - b - c",
+		"two  spaces":            "two  spaces",
+		"tab\there":              "tab-here",
+		"no-break\u00a0space":    "no-break-space",
+		" - edges - ":            "edges",
 		"café_notes.v2":          "café_notes.v2",
 		"???":                    "untitled",
 		"":                       "untitled",
@@ -165,7 +169,7 @@ func TestTemplates(t *testing.T) {
 		r := v.fromTemplate(u, body)
 		require.Equal(t, http.StatusCreated, r.code, string(r.body))
 		note := decodeNote(t, r)
-		require.Equal(t, "work/Weekly-sync.md", note.Path)
+		require.Equal(t, "work/Weekly sync.md", note.Path)
 		content := v.readRaw(u, note.Path)
 		require.True(t, strings.HasPrefix(content, "# Weekly sync!\n"), content)
 		require.Contains(t, content, " · work") // the test helper names the Space by its slug
