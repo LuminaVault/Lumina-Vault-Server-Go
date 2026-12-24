@@ -33,7 +33,7 @@ func NFDPath(path string) string { return norm.NFD.String(path) }
 // spellingSQL finds the row a name means, best match first: the row at the
 // exact bytes ($2), else the row at the NFC spelling ($3), else a row whose
 // path is that name in another normalization form. normalize() is built into
-// Postgres 13+, so this works on a database without go-only migration 00015;
+// Postgres 13+, so this works on a database without go-only migration 00018;
 // that migration only adds the index behind the third arm.
 const spellingSQL = `SELECT path FROM vault_files
 	WHERE tenant_id = $1 AND (path = $2 OR path = $3 OR normalize(path, NFC) = $3)

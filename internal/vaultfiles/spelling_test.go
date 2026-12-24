@@ -61,12 +61,12 @@ func TestSpellingOrder(t *testing.T) {
 	require.Equal(t, cafeNFC, resolved, "a new path is NFC")
 }
 
-// The lookup does not need migration 00015's index: the parity databases are
+// The lookup does not need migration 00018's index: the parity databases are
 // Swift-migrated and never get it.
 func TestSpellingWithoutItsIndex(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	raw, err := fs.ReadFile(migrations.SQL(), "00015_vault_files_path_nfc.sql")
+	raw, err := fs.ReadFile(migrations.SQL(), "00018_vault_files_path_nfc.sql")
 	require.NoError(t, err)
 	up, down, ok := strings.Cut(string(raw), "-- +goose Down")
 	require.True(t, ok)
