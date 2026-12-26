@@ -42,6 +42,10 @@ const (
 	stateSaving    = "saving"
 
 	eventTerminal = "terminal"
+
+	// pipelineVersion is what InsertItem labels new items. Bump both when older results
+	// must not be reused. Before v3 the model saw only a file's path.
+	pipelineVersion = "multimodal-v3"
 )
 
 // LinkCapturer is LinkCaptureService.captureLink, reduced to the file id the
@@ -495,7 +499,7 @@ func (w *Worker) saveResult(ctx context.Context, item *db.IngestionItem, space *
 }
 
 // reuseCompletedAnalysis clones the newest completed analysis of the same bytes
-// under the same pipeline into a new memory for this item.
+// under the current pipeline into a new memory for this item.
 func (w *Worker) reuseCompletedAnalysis(ctx context.Context, item *db.IngestionItem, space *uuid.UUID) (bool, error) {
 	if item.ContentSha256 == nil {
 		return false, nil
@@ -510,7 +514,7 @@ func (w *Worker) reuseCompletedAnalysis(ctx context.Context, item *db.IngestionI
 SELECT id, memory_id, summary, credibility FROM ingestion_items
 WHERE tenant_id = $1 AND content_sha256 = $2 AND pipeline_version = $3 AND state = 'completed' AND id <> $4
 ORDER BY updated_at DESC LIMIT 1`,
-		item.TenantID, *item.ContentSha256, item.PipelineVersion, item.ID).Scan(&sourceID, &sourceMemory, &summary, &credibility)
+		item.TenantID, *item.ContentSha256, pipelineVersion, item.ID).Scan(&sourceID, &sourceMemory, &summary, &credibility)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !sourceMemory.Valid) {
 		return false, nil
 	}
@@ -587,8 +591,12 @@ func optionalUUID(id pgtype.UUID) *uuid.UUID {
 }
 
 // RecoverExpiredWork is recoverExpiredWork: it requeues items whose worker lease
-// ran out mid-flight.
+// ran out mid-flight. One out of attempts is given up instead: deferOrBlock never sees a
+// file that takes the process down with it, and it would do so again every hour.
 func (w *Worker) RecoverExpiredWork(ctx context.Context) error {
+	if err := w.giveUpExpiredWork(ctx); err != nil {
+		return err
+	}
 	_, err := w.m.pool.Exec(ctx, `
 UPDATE ingestion_items
 SET state = 'queued', next_attempt_at = NOW(), lease_expires_at = NULL,
@@ -596,6 +604,30 @@ SET state = 'queued', next_attempt_at = NOW(), lease_expires_at = NULL,
 WHERE state IN ('extracting', 'analyzing', 'saving')
   AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW()`)
 	return err
+}
+
+func (w *Worker) giveUpExpiredWork(ctx context.Context) error {
+	rows, err := w.m.pool.Query(ctx, `
+UPDATE ingestion_items
+SET state = 'failed', next_attempt_at = NULL, lease_expires_at = NULL,
+    source_token_hash = NULL, source_token_expires_at = NULL,
+    error_message = 'We could not finish reading this file, so we stopped trying.', updated_at = NOW()
+WHERE state IN ('extracting', 'analyzing', 'saving')
+  AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW() AND attempts >= $1
+RETURNING `+itemColumns, maximumAutomaticAttempts)
+	if err != nil {
+		return err
+	}
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[db.IngestionItem])
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if err := w.finishTerminalFailure(ctx, &items[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type staleUpload struct {

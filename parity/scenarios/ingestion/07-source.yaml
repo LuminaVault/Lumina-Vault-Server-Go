@@ -2,6 +2,8 @@
 # gates it, and no route can mint a token (the worker does), so the tokens are
 # seeded on items a scenario then uploads (parity/seed/ingestion.sql).
 module: ingestion
+# Snapshots hold the rows other scenarios created: Go labels those multimodal-v3, Swift v2.
+ignore: ["snapshot:ingestion_items.pipeline_version"]
 steps:
   - {name: before the upload the item has no file, request: {method: GET, path: /v1/ingestion-sources/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}}
   - {name: head before the upload, request: {method: HEAD, path: /v1/ingestion-sources/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}, headers: [Content-Length]}

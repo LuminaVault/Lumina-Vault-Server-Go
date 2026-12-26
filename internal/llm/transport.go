@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"lumina/internal/swiftstr"
 	"lumina/internal/telemetry"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -84,6 +85,10 @@ func (t *Transport) ChatCompletions(ctx context.Context, payload []byte, session
 	return t.completeDecided(ctx, payload, sessionKey, sessionID, decision, true)
 }
 
+// visionProviders are those whose adapters deliver an image and whose chat models all
+// see it. The rest pass the payload on to whatever model is configured.
+var visionProviders = []ProviderKind{Anthropic, Gemini, OpenAI}
+
 // completeDecided is the candidate loop shared by ChatCompletions (which picks)
 // and ChatCompletionsDecided (which is handed a pick). allowEnsemble is false on
 // the decided path, which walks the candidates only.
@@ -99,7 +104,7 @@ func (t *Transport) completeDecided(ctx context.Context, payload []byte, session
 	started := time.Now()
 	fallbackCount := 0
 
-	if c := decision.Cerberus; allowEnsemble && c != nil && c.Strategy == StrategyEnsemble {
+	if c := decision.Cerberus; allowEnsemble && !values.NeedsVision && c != nil && c.Strategy == StrategyEnsemble {
 		if ensemble := t.runEnsemble(ctx, payload, sessionKey, sessionID, c, prompt); ensemble != nil {
 			t.completeEnsemble(ctx, values, c, ensemble)
 			publishRouteOutcome(values, ensemble.Route, c)
@@ -117,6 +122,9 @@ func (t *Transport) completeDecided(ctx context.Context, payload []byte, session
 		adapter, ok := t.Registry.Adapter(candidate.Provider)
 		if !ok {
 			slog.WarnContext(ctx, "router decision had unregistered provider", "provider", candidate.Provider)
+			continue
+		}
+		if values.NeedsVision && !slices.Contains(visionProviders, candidate.Provider) {
 			continue
 		}
 		mode := dispatchMode(decision, values)

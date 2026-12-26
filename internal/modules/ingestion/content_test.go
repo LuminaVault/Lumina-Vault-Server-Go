@@ -9,8 +9,10 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -108,6 +110,39 @@ func TestALongFileIsCutAndTheMemorySaysSo(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, userContent(t, chat).(string), "THE END")
 	require.Equal(t, "M\n\n"+truncatedNotice, got.Markdown)
+}
+
+// Uploads may be 2 GB. Only what the model can use is read into memory.
+func TestAHugeTextFileIsNotReadWhole(t *testing.T) {
+	path := vaultFile(t, "huge.txt", []byte("start of the file\n"))
+	require.NoError(t, os.Truncate(path, 1<<30)) // sparse: takes no space on disk
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := readText(path)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(32<<20))
+}
+
+// The cut must not land inside a character and make good text look like binary.
+func TestALongTextOfWideCharactersIsCutCleanly(t *testing.T) {
+	got, err := readText(vaultFile(t, "a.txt", []byte("x"+strings.Repeat("\U0001F600", maxSourceCharacters+10))))
+	require.NoError(t, err)
+	require.True(t, got.truncated)
+	require.Equal(t, maxSourceCharacters, utf8.RuneCountInString(got.text))
+	require.True(t, utf8.ValidString(got.text))
+}
+
+// A model that cannot see an image must not be asked about one.
+func TestAnImageAsksForAModelThatCanSee(t *testing.T) {
+	chat := &stubChat{reply: goodReply}
+	p := &HermesProcessor{Chat: chat}
+	_, err := p.Process(context.Background(), tenant, vaultFile(t, "a.png", []byte("\x89PNG\r\n\x1a\n")), "image/png")
+	require.NoError(t, err)
+	require.True(t, chat.needsVision)
+	_, err = p.Process(context.Background(), tenant, vaultFile(t, "a.txt", []byte("words")), "text/plain")
+	require.NoError(t, err)
+	require.False(t, chat.needsVision)
 }
 
 // Nothing was read, so nothing may be made up: the model is never asked, and the

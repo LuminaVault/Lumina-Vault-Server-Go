@@ -2,6 +2,8 @@
 # blocked_capability, extracting and saving, so those rows are seeded. b3 starts
 # attention, b4 active. Neither route records an event.
 module: ingestion
+# Snapshots hold the rows other scenarios created: Go labels those multimodal-v3, Swift v2.
+ignore: ["snapshot:ingestion_items.pipeline_version"]
 steps:
   - {name: retry a bad batch id, as: ing_ann, request: {method: POST, path: /v1/ingestions/nope/items/1A6E4000-0000-4000-8000-000000000020/retry}}
   - {name: retry a bad item id, as: ing_ann, request: {method: POST, path: /v1/ingestions/1A6E3000-0000-4000-8000-000000000003/items/nope/retry}}

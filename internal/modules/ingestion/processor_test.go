@@ -15,9 +15,12 @@ type stubChat struct {
 	payload    []byte
 	sessionKey string
 	reply      string
+	// needsVision is what the last call asked of the router.
+	needsVision bool
 }
 
-func (s *stubChat) ChatCompletions(_ context.Context, payload []byte, sessionKey, _ string) (llm.Metadata, error) {
+func (s *stubChat) ChatCompletions(ctx context.Context, payload []byte, sessionKey, _ string) (llm.Metadata, error) {
+	s.needsVision = llm.RoutingValues(ctx).NeedsVision
 	s.payload, s.sessionKey = payload, sessionKey
 	data, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": s.reply}}}})
 	return llm.Metadata{Data: data}, nil

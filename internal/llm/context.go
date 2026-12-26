@@ -126,6 +126,9 @@ type Values struct {
 	// claimed any free-lane grant for). RoutedStreamService streams it as
 	// decided instead of picking again.
 	PreDecidedRoute *Decision
+	// NeedsVision limits a buffered completion to the providers whose adapters deliver
+	// images. Any other may drop the image, or not say that its model cannot see it.
+	NeedsVision bool
 }
 
 type valuesKey struct{}

@@ -816,3 +816,20 @@ func TestPayloadHelpers(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "12345678901234567", fmt.Sprint(big["max_tokens"]), "numbers survive the round trip")
 }
+
+// A model that cannot see may drop an image and answer anyway, so with NeedsVision only
+// the providers whose adapters deliver images are tried.
+func TestNeedsVisionSkipsProvidersThatCannotSee(t *testing.T) {
+	blind := &scriptedAdapter{kind: HermesGateway, outcomes: []outcome{{data: `{"from":"blind"}`}, {data: `{"from":"blind"}`}}}
+	sees := &scriptedAdapter{kind: Gemini, outcomes: []outcome{{data: `{"from":"sees"}`}}}
+	tr := transportFor(Decision{Primary: Route{HermesGateway, "stub"}, Fallbacks: []Route{{Gemini, "stub"}}}, blind, sees)
+
+	got, err := tr.ChatCompletions(WithValues(context.Background(), func(v *Values) { v.NeedsVision = true }), []byte(`{"messages":[]}`), "k", "")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"from":"sees"}`, string(got.Data))
+	assert.Zero(t, blind.callCount())
+
+	got, err = tr.ChatCompletions(context.Background(), []byte(`{"messages":[]}`), "k", "")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"from":"blind"}`, string(got.Data))
+}

@@ -14,12 +14,16 @@ import (
 var (
 	// ErrAudioRefused is a recording the service cannot decode.
 	ErrAudioRefused = errors.New("transcribe: the service refused this recording")
-	// ErrAudioTooLong is a recording that was not done within the timeout.
+	// ErrAudioTooLong is a long recording that was not done within the timeout.
 	ErrAudioTooLong = errors.New("transcribe: this recording takes too long")
 )
 
 // importChannel is what the usage rows of an imported file say.
 const importChannel = "import"
+
+// longAudioBytes is about 25 minutes of speech at the lowest usual rate, 16 kbit/s. A
+// smaller recording cannot itself be what took too long.
+const longAudioBytes = 3 << 20
 
 // Transcriber is the routes' speech to text for the rest of the server: the same
 // service, wire format and metering, with the caller's own timeout. The routes allow
@@ -54,7 +58,7 @@ func (t *Transcriber) Transcribe(ctx context.Context, tenant uuid.UUID, audio []
 		return "", ctx.Err()
 	case errors.Is(err, errRejected):
 		return "", ErrAudioRefused
-	case time.Since(started) >= t.timeout:
+	case time.Since(started) >= t.timeout && len(audio) >= longAudioBytes:
 		return "", ErrAudioTooLong
 	}
 	return "", err

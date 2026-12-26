@@ -159,6 +159,9 @@ func (p *HermesProcessor) Process(ctx context.Context, tenant uuid.UUID, source,
 	if err != nil {
 		return Result{}, err
 	}
+	if content.image {
+		ctx = llm.WithValues(ctx, func(v *llm.Values) { v.NeedsVision = true })
+	}
 	meta, err := p.Chat.ChatCompletions(ctx, payload, ids.Upper(tenant), "")
 	if err != nil {
 		return Result{}, err
@@ -206,6 +209,7 @@ const analyzeInstructions = "Analyze the file below, which a user saved in their
 type analyzeContent struct {
 	message   any
 	truncated bool
+	image     bool
 }
 
 // messageContent is the user message: the instructions with the file's text, or the
@@ -220,7 +224,7 @@ func (p *HermesProcessor) messageContent(ctx context.Context, tenant uuid.UUID, 
 	}
 	instructions := analyzeInstructions + "Content-Type: " + contentType
 	if file.imageURI != "" {
-		return analyzeContent{message: []map[string]any{
+		return analyzeContent{image: true, message: []map[string]any{
 			{"type": "image_url", "image_url": map[string]any{"url": file.imageURI}},
 			{"type": "text", "text": instructions},
 		}}, nil

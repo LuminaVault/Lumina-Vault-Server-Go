@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"lumina/internal/pdftext"
 	"net/http"
 	"os"
@@ -21,7 +22,7 @@ const (
 	// maxAudioBytes is the voice routes' own cap.
 	maxAudioBytes = 25 << 20
 	// maxPDFBytes leaves pdfium room to work in: the file is copied into its memory.
-	maxPDFBytes = 50 << 20
+	maxPDFBytes = 25 << 20
 
 	truncatedNotice = "*Only the first part of this file was read, because it is very long.*"
 )
@@ -67,7 +68,7 @@ func (p *HermesProcessor) readSource(ctx context.Context, tenant uuid.UUID, path
 }
 
 func readPDF(ctx context.Context, path string) (sourceContent, error) {
-	data, err := readCapped(path, maxPDFBytes, "This PDF is too large. The limit is 50 MB.")
+	data, err := readCapped(path, maxPDFBytes, "This PDF is too large. The limit is 25 MB.")
 	if err != nil {
 		return sourceContent{}, err
 	}
@@ -116,7 +117,7 @@ func (p *HermesProcessor) readAudio(ctx context.Context, tenant uuid.UUID, path,
 }
 
 func readText(path string) (sourceContent, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // the vault path of this item's own file
+	data, more, err := readPrefix(path, maxSourceCharacters*utf8.UTFMax)
 	if err != nil {
 		return sourceContent{}, err
 	}
@@ -126,7 +127,35 @@ func readText(path string) (sourceContent, error) {
 	if strings.TrimSpace(string(data)) == "" {
 		return sourceContent{}, unreadable("This file is empty.")
 	}
-	return cutText(string(data)), nil
+	content := cutText(string(data))
+	content.truncated = content.truncated || more
+	return content, nil
+}
+
+// readPrefix reads at most limit bytes, and drops a character the limit cut in half.
+func readPrefix(path string, limit int) (data []byte, more bool, err error) {
+	f, err := os.Open(path) //nolint:gosec // the vault path of this item's own file
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err = io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(data) <= limit {
+		return data, false, nil
+	}
+	data = data[:limit]
+	for i := 1; i < utf8.UTFMax && i <= len(data); i++ {
+		if last := data[len(data)-i:]; utf8.RuneStart(last[0]) {
+			if !utf8.FullRune(last) {
+				data = data[:len(data)-i]
+			}
+			break
+		}
+	}
+	return data, true, nil
 }
 
 func cutText(text string) sourceContent {

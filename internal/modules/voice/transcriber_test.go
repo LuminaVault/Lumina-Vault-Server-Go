@@ -67,8 +67,16 @@ func slowWhisper(t *testing.T) *httptest.Server {
 // would take just as long.
 func TestTranscriberGivesUpOnARecordingThatTakesTooLong(t *testing.T) {
 	tr, _ := testTranscriber(slowWhisper(t).URL, 50*time.Millisecond)
-	_, err := tr.Transcribe(context.Background(), uuid.New(), []byte("x"), "audio/mp4")
+	_, err := tr.Transcribe(context.Background(), uuid.New(), make([]byte, longAudioBytes), "audio/mp4")
 	require.ErrorIs(t, err, ErrAudioTooLong)
+}
+
+// A short clip that runs out of time was waiting for whisper, not too long itself.
+func TestTranscriberBlamesTheServiceWhenAShortClipTakesTooLong(t *testing.T) {
+	tr, _ := testTranscriber(slowWhisper(t).URL, 50*time.Millisecond)
+	_, err := tr.Transcribe(context.Background(), uuid.New(), []byte("x"), "audio/mp4")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrAudioTooLong)
 }
 
 // The import worker stops with the server; the voice routes keep running instead.

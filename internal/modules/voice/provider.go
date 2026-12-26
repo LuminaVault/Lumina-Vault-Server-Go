@@ -266,8 +266,10 @@ func audioFilename(mime string) string {
 		return "audio.mp4"
 	case "audio/wav", "audio/x-wav", "audio/wave":
 		return "audio.wav"
-	case "audio/mpeg":
+	case "audio/mpeg", "audio/mp3":
 		return "audio.mp3"
+	case "audio/aac":
+		return "audio.aac"
 	case "audio/mpga":
 		return "audio.mpga"
 	case "audio/webm":

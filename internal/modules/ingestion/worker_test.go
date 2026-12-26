@@ -291,6 +291,44 @@ func TestWorkerFailsAnUnreadableFileAtOnce(t *testing.T) {
 	require.Len(t, we.push.calls, 1)
 }
 
+// A file that takes the server down with it never reaches the retry limit in the usual
+// way. Its lease runs out each time, so the limit has to hold there too.
+func TestAFileThatKeepsCrashingTheServerIsGivenUp(t *testing.T) {
+	we := setupWorker(t)
+	b := we.queuedFile(alice, "crasher")
+	id := b.Items[0].ID
+	_, err := we.pool.Exec(context.Background(), `UPDATE ingestion_items SET state = 'extracting', attempts = 3,
+		lease_expires_at = now() - interval '1 second' WHERE id = $1`, id)
+	require.NoError(t, err)
+
+	require.False(t, we.processNext(), "nothing left to claim")
+
+	r := we.item(id)
+	require.Equal(t, "failed", r.state)
+	require.Equal(t, "We could not finish reading this file, so we stopped trying.", *r.errMsg)
+	require.Nil(t, r.lease)
+	require.Empty(t, we.proc.sources)
+	require.Equal(t, []string{"state_changed:queued", "terminal:failed"}, we.events(id))
+	require.Len(t, we.push.calls, 1)
+	require.Equal(t, "attention", we.batchState(b.ID))
+}
+
+// An upload from just before v3 went live carries the old label but gets no old result.
+func TestAnItemQueuedBeforeV3GetsNoOldAnalysis(t *testing.T) {
+	we := setupWorker(t)
+	first := we.queuedFile(alice, "same bytes")
+	require.True(t, we.processNext())
+	second := we.queuedFile(alice, "same bytes")
+	_, err := we.pool.Exec(context.Background(), `UPDATE ingestion_items SET pipeline_version = 'multimodal-v2',
+		state = CASE WHEN id = $1 THEN 'completed' ELSE state END WHERE id IN ($1, $2)`, first.Items[0].ID, second.Items[0].ID)
+	require.NoError(t, err)
+
+	require.True(t, we.processNext())
+
+	require.Nil(t, we.item(second.Items[0].ID).reusedFrom)
+	require.Len(t, we.proc.sources, 2)
+}
+
 // Before v3 the model saw only a file's path, so what it wrote about the same bytes
 // cannot be trusted and is not copied.
 func TestWorkerDoesNotReuseAnAnalysisFromBeforeFilesWereRead(t *testing.T) {

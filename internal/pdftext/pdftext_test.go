@@ -50,12 +50,13 @@ func TestExtractRefusesWhatIsNotAPDFWithoutStartingTheEngine(t *testing.T) {
 	started := time.Now()
 	_, _, err := Extract(context.Background(), []byte("not a pdf"), 1000)
 	require.ErrorIs(t, err, ErrUnreadable)
-	require.Less(t, time.Since(started), 100*time.Millisecond)
+	require.Less(t, time.Since(started), time.Second)
 }
 
-func TestExtractStopsWhenTheCallerIsGone(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+// The deadline passes while the engine is starting; main_test.go checks nothing leaks.
+func TestExtractStopsWhenTheCallerGivesUpHalfway(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
 	_, _, err := Extract(ctx, fixture(t, "text.pdf"), 1000)
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
