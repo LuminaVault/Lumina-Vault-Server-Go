@@ -343,6 +343,8 @@ func geminiParts(msg map[string]any) []map[string]any {
 	_, hasToolCalls := msg["tool_calls"]
 	if text, ok := msg["content"].(string); ok && text != "" {
 		parts = append(parts, map[string]any{"text": text})
+	} else if list, ok := objects(msg["content"]); ok {
+		parts = append(parts, geminiContentParts(list)...)
 	} else if !hasContent && hasToolCalls {
 		parts = append(parts, map[string]any{"text": ""})
 	}
@@ -370,6 +372,31 @@ func geminiParts(msg map[string]any) []map[string]any {
 			}
 		}
 		parts = append(parts, map[string]any{"name": name, "args": args, "_callId": id})
+	}
+	return parts
+}
+
+// geminiContentParts translates OpenAI's list form of content. A part Gemini cannot take
+// is named in the text: left out in silence, the model would describe an image it never
+// got.
+func geminiContentParts(list []map[string]any) []map[string]any {
+	parts := make([]map[string]any, 0, len(list))
+	for _, part := range list {
+		if text, ok := part["text"].(string); ok {
+			if text != "" {
+				parts = append(parts, map[string]any{"text": text})
+			}
+			continue
+		}
+		image, _ := part["image_url"].(map[string]any)
+		target, _ := image["url"].(string)
+		header, data, _ := strings.Cut(target, ",")
+		mediaType, isBase64 := strings.CutSuffix(strings.TrimPrefix(header, "data:"), ";base64")
+		if strings.HasPrefix(header, "data:") && isBase64 && data != "" {
+			parts = append(parts, map[string]any{"inline_data": map[string]any{"mime_type": mediaType, "data": data}})
+			continue
+		}
+		parts = append(parts, map[string]any{"text": "[An attachment could not be delivered. You cannot see it.]"})
 	}
 	return parts
 }

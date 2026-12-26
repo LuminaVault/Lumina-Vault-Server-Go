@@ -223,6 +223,14 @@ func TestGeminiRequestTranslation(t *testing.T) {
 		assert.Equal(t, []any{obj{"role": "user", "parts": []any{}}}, body["contents"])
 		assert.NotContains(t, geminiTranslate(t, `{"messages":[]}`), "contents")
 	})
+	t.Run("an image goes along with its text", func(t *testing.T) {
+		body := geminiTranslate(t, `{"messages":[{"role":"user","content":[
+			{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},{"type":"text","text":"what is this"}]}]}`)
+		assert.Equal(t, []any{obj{"role": "user", "parts": []any{
+			obj{"inline_data": obj{"mime_type": "image/png", "data": "QUJD"}},
+			obj{"text": "what is this"},
+		}}}, body["contents"])
+	})
 	t.Run("QUIRK: a tool call part is bare, not wrapped in functionCall", func(t *testing.T) {
 		body := geminiTranslate(t, `{"messages":[{"role":"assistant","tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{\"a\":1}"}},{"id":"c2","function":{"name":"g","arguments":"not json"}},{"function":{"name":"skipped"}}]}]}`)
 		assert.Equal(t, []any{obj{"role": "model", "parts": []any{

@@ -19,7 +19,7 @@ UPDATE ingestion_batches SET state = $3, updated_at = $4 WHERE tenant_id = $1 AN
 -- name: InsertItem :exec
 INSERT INTO ingestion_items (id, tenant_id, batch_id, kind, state, file_name, content_type, size_bytes,
                              uploaded_bytes, expected_sha256, url, attempts, pipeline_version, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, 0, 'multimodal-v2', $11, $11);
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, 0, 'multimodal-v3', $11, $11);
 
 -- name: GetItem :one
 SELECT * FROM ingestion_items WHERE tenant_id = $1 AND batch_id = $2 AND id = $3 LIMIT 1;

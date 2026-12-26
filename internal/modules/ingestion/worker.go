@@ -299,6 +299,17 @@ func (w *Worker) process(ctx context.Context, item *db.IngestionItem, space *uui
 		contentType = "text/html"
 	}
 	result, err := w.d.Processor.Process(ctx, tenant, source, contentType)
+	if bad, ok := errors.AsType[*UnreadableError](err); ok {
+		item.State = stateFailed
+		item.LeaseExpiresAt = nil
+		item.SourceTokenHash = nil
+		item.SourceTokenExpiresAt = nil
+		item.ErrorMessage = &bad.Reason
+		if err := w.save(ctx, item, colState, colLease, colTokenHash, colTokenExpires, colError); err != nil {
+			return err
+		}
+		return w.finishTerminalFailure(ctx, item)
+	}
 	if err != nil {
 		return w.deferOrBlock(ctx, item, err)
 	}

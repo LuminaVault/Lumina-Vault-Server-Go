@@ -13,9 +13,12 @@ import (
 	"lumina/internal/llm"
 	"lumina/internal/memorystore"
 	"lumina/internal/modules/ingestion"
+	"lumina/internal/modules/voice"
 	"lumina/internal/ssrfguard"
+	"lumina/internal/usagemeter"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -68,8 +71,11 @@ func (a *agent) ingestionWorkerJob(mod *ingestion.Module, links *linkcapture.Ser
 			captured, err := links.CaptureLink(ctx, tenant, rawURL, nil, space)
 			return captured.FileID, err
 		},
-		Processor: &ingestion.HermesProcessor{Chat: a.stack.Transport, Ingest: ingest, Model: cfg.HermesDefaultModel},
-		Memories:  memories, Embeddings: a.embeddings,
+		Processor: &ingestion.HermesProcessor{
+			Chat: a.stack.Transport, Ingest: ingest, Model: cfg.HermesDefaultModel,
+			Transcriber: importTranscriber{voice.NewTranscriber(a.pool, usagemeter.New(a.pool), voiceConfig(cfg), importTranscribeTimeout)},
+		},
+		Memories: memories, Embeddings: a.embeddings,
 		Push: apns.New(a.pool, apns.Config{
 			Enabled: cfg.APNSEnabled, BundleID: cfg.APNSBundleID, TeamID: cfg.APNSTeamID, KeyID: cfg.APNSKeyID,
 			PrivateKeyPath: cfg.APNSPrivateKeyPath, Environment: cfg.APNSEnvironment,
@@ -80,4 +86,26 @@ func (a *agent) ingestionWorkerJob(mod *ingestion.Module, links *linkcapture.Ser
 		Log:           slog.Default().With("label", "lv.ingestion.worker"),
 	})
 	return worker.Job(), nil
+}
+
+// importTranscribeTimeout allows about 25 minutes of speech: whisper takes 0.38 s for a
+// second of audio. It has one replica, which voice notes and Norviq use too.
+const importTranscribeTimeout = 10 * time.Minute
+
+// importTranscriber tells the import worker which failures are the recording's fault.
+type importTranscriber struct{ voice *voice.Transcriber }
+
+func (t importTranscriber) Transcribe(ctx context.Context, tenant uuid.UUID, audio []byte, mime string) (string, error) {
+	text, err := t.voice.Transcribe(ctx, tenant, audio, mime)
+	return text, recordingFault(err)
+}
+
+func recordingFault(err error) error {
+	switch {
+	case errors.Is(err, voice.ErrAudioRefused):
+		return &ingestion.UnreadableError{Reason: "We could not play this recording."}
+	case errors.Is(err, voice.ErrAudioTooLong):
+		return &ingestion.UnreadableError{Reason: "This recording is too long. The limit is about 25 minutes."}
+	}
+	return err
 }

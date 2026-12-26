@@ -270,6 +270,43 @@ func TestWorkerDefersThenBlocksAfterThreeAttempts(t *testing.T) {
 	require.Equal(t, "attention", we.batchState(b.ID))
 }
 
+// A file nobody can read fails at once with its reason: trying again would not help,
+// and there must be no memory about something that was never read.
+func TestWorkerFailsAnUnreadableFileAtOnce(t *testing.T) {
+	we := setupWorker(t)
+	we.proc.err = &ingestion.UnreadableError{Reason: "Video files are not supported yet."}
+	b := we.queuedFile(alice, "unreadable")
+	id := b.Items[0].ID
+
+	require.True(t, we.processNext())
+
+	r := we.item(id)
+	require.Equal(t, "failed", r.state)
+	require.Equal(t, 1, r.attempts)
+	require.Equal(t, "Video files are not supported yet.", *r.errMsg)
+	require.Nil(t, r.next)
+	require.Nil(t, r.lease)
+	require.Nil(t, r.memory)
+	require.Equal(t, []string{"state_changed:queued", "terminal:failed"}, we.events(id))
+	require.Len(t, we.push.calls, 1)
+}
+
+// Before v3 the model saw only a file's path, so what it wrote about the same bytes
+// cannot be trusted and is not copied.
+func TestWorkerDoesNotReuseAnAnalysisFromBeforeFilesWereRead(t *testing.T) {
+	we := setupWorker(t)
+	first := we.queuedFile(alice, "same bytes")
+	require.True(t, we.processNext())
+	_, err := we.pool.Exec(context.Background(), `UPDATE ingestion_items SET state = 'completed', pipeline_version = 'multimodal-v2' WHERE id = $1`, first.Items[0].ID)
+	require.NoError(t, err)
+
+	second := we.queuedFile(alice, "same bytes")
+	require.True(t, we.processNext())
+
+	require.Nil(t, we.item(second.Items[0].ID).reusedFrom)
+	require.Len(t, we.proc.sources, 2)
+}
+
 // The three capability gates block before the processor runs.
 func TestWorkerCapabilityGates(t *testing.T) {
 	unsupported, yes := hermescaps.Unsupported, true

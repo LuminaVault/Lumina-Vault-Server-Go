@@ -37,13 +37,14 @@ func (s *stubIngest) Ingest(_ context.Context, _ uuid.UUID, u *url.URL, contentT
 
 var tenant = uuid.MustParse("A11CE000-0000-4000-8000-000000000001")
 
-// A local path goes to a JSON-mode chat completion; fences are stripped and the
+// A local file goes to a JSON-mode chat completion; fences are stripped and the
 // score and confidence clamped.
 func TestHermesProcessorChatPath(t *testing.T) {
 	chat := &stubChat{reply: "```json\n{\"title\":\"T\",\"markdown\":\"M\",\"summary\":\"S\",\"tags\":[\"a\"]," +
 		"\"credibility\":{\"score\":140,\"confidence\":1.5,\"signals\":[],\"rationale\":\"R\",\"version\":\"v\"}}\n```"}
 	p := &HermesProcessor{Chat: chat, Ingest: &stubIngest{}, Model: "hermes-default"}
-	got, err := p.Process(context.Background(), tenant, "/vault/raw/inbox/a.pdf", "application/pdf")
+	path := vaultFile(t, "a.txt", []byte("what the file says"))
+	got, err := p.Process(context.Background(), tenant, path, "text/plain")
 	require.NoError(t, err)
 	require.Equal(t, "T", got.Title)
 	require.Equal(t, 100, *got.Credibility.Score)
@@ -57,19 +58,19 @@ func TestHermesProcessorChatPath(t *testing.T) {
 	require.Equal(t, map[string]any{"type": "json_object"}, body["response_format"])
 	msgs := body["messages"].([]any)
 	content := msgs[0].(map[string]any)["content"].(string)
-	require.Contains(t, content, "Source: /vault/raw/inbox/a.pdf\nContent-Type: application/pdf")
+	require.Contains(t, content, "Content-Type: text/plain\n\n<file>\nwhat the file says\n</file>")
 
 	chat.reply = "no json here"
-	_, err = p.Process(context.Background(), tenant, "/x", "text/plain")
+	_, err = p.Process(context.Background(), tenant, path, "text/plain")
 	require.EqualError(t, err, "Hermes returned no ingestion result")
 
 	chat.reply = `{"title":"T","markdown":"M","summary":"S","tags":[],"credibility":{"score":null,"confidence":0.5,"signals":[],"rationale":"R","version":"v"}}`
-	got, err = p.Process(context.Background(), tenant, "/x", "text/plain")
+	got, err = p.Process(context.Background(), tenant, path, "text/plain")
 	require.NoError(t, err)
 	require.Nil(t, got.Credibility.Score)
 
 	chat.reply = `{"title":"T","markdown":"M","summary":"S","credibility":{"confidence":0.5,"signals":[],"rationale":"R","version":"v"}}`
-	_, err = p.Process(context.Background(), tenant, "/x", "text/plain")
+	_, err = p.Process(context.Background(), tenant, path, "text/plain")
 	require.EqualError(t, err, "keyNotFound(tags)")
 }
 
@@ -88,11 +89,12 @@ func TestHermesProcessorIngestPath(t *testing.T) {
 	require.InDelta(t, 0.0, got.Credibility.Confidence, 0)
 	require.Equal(t, []string{"x"}, got.Tags)
 
-	// Without an ingestion transport a URL goes through chat.
-	chat := &stubChat{reply: `{"title":"T","markdown":"M","summary":"S","tags":[],"credibility":{"score":1,"confidence":0.5,"signals":[],"rationale":"R","version":"v"}}`}
+	// Without an ingestion transport nobody can open a URL, the model included.
+	chat := &stubChat{reply: goodReply}
 	_, err = (&HermesProcessor{Chat: chat, Model: "m"}).Process(context.Background(), tenant, "https://example.com", "text/html")
-	require.NoError(t, err)
-	require.NotNil(t, chat.payload)
+	var unreadable *UnreadableError
+	require.ErrorAs(t, err, &unreadable)
+	require.Nil(t, chat.payload)
 }
 
 func TestRetryDelay(t *testing.T) {

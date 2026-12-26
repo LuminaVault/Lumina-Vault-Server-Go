@@ -2,6 +2,9 @@
 # items before it are written, with no transaction: the snapshots show the rows
 # a refused request leaves behind.
 module: ingestion
+# Go labels a new item multimodal-v3, so that results from before the files were read
+# are not reused; Swift stays on v2.
+ignore: ["$.items[*].pipelineVersion", "$.batches[*].items[*].pipelineVersion", "snapshot:ingestion_items.pipeline_version"]
 steps:
   - name: a url and a file
     as: alice
