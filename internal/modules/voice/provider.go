@@ -187,6 +187,16 @@ func newOpenAICompatibleProvider(baseURL, apiKey, model string) openAICompatible
 	}
 }
 
+// withTimeout is p with one limit for the whole call instead of the routes' two.
+func (p openAICompatibleProvider) withTimeout(d time.Duration) openAICompatibleProvider {
+	client := http.Client{Timeout: d}
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		client.Transport = t.Clone()
+	}
+	p.client = &client
+	return p
+}
+
 func (p openAICompatibleProvider) transcribe(ctx context.Context, audio []byte, mime string) (upstreamResult, error) {
 	boundary := "Boundary-" + strings.ToUpper(uuid.NewString())
 	body := buildMultipartBody(boundary, audio, audioFilename(mime), mime, p.model)
@@ -256,8 +266,10 @@ func audioFilename(mime string) string {
 		return "audio.mp4"
 	case "audio/wav", "audio/x-wav", "audio/wave":
 		return "audio.wav"
-	case "audio/mpeg":
+	case "audio/mpeg", "audio/mp3":
 		return "audio.mp3"
+	case "audio/aac":
+		return "audio.aac"
 	case "audio/mpga":
 		return "audio.mpga"
 	case "audio/webm":

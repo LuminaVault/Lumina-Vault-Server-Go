@@ -280,6 +280,11 @@ github.com/jackc/puddle/v2/internal/genstack
 # github.com/jbenet/go-context v0.0.0-20150711004518-d14ea06fba99
 ## explicit
 github.com/jbenet/go-context/io
+# github.com/jolestar/go-commons-pool/v2 v2.1.2
+## explicit; go 1.13
+github.com/jolestar/go-commons-pool/v2
+github.com/jolestar/go-commons-pool/v2/collections
+github.com/jolestar/go-commons-pool/v2/concurrent
 # github.com/kevinburke/ssh_config v1.2.0
 ## explicit
 github.com/kevinburke/ssh_config
@@ -294,6 +299,22 @@ github.com/klauspost/compress/internal/regmask
 github.com/klauspost/compress/internal/snapref
 github.com/klauspost/compress/zstd
 github.com/klauspost/compress/zstd/internal/xxhash
+# github.com/klippa-app/go-pdfium v1.22.0
+## explicit; go 1.26.7
+github.com/klippa-app/go-pdfium
+github.com/klippa-app/go-pdfium/enums
+github.com/klippa-app/go-pdfium/errors
+github.com/klippa-app/go-pdfium/internal/image/image_jpeg
+github.com/klippa-app/go-pdfium/internal/implementation_webassembly
+github.com/klippa-app/go-pdfium/internal/pdfium_wasm
+github.com/klippa-app/go-pdfium/internal/renderutil
+github.com/klippa-app/go-pdfium/internal/textextract
+github.com/klippa-app/go-pdfium/references
+github.com/klippa-app/go-pdfium/requests
+github.com/klippa-app/go-pdfium/responses
+github.com/klippa-app/go-pdfium/structs
+github.com/klippa-app/go-pdfium/webassembly
+github.com/klippa-app/go-pdfium/webassembly/imports
 # github.com/labstack/echo/v5 v5.5.0
 ## explicit; go 1.25.0
 github.com/labstack/echo/v5
@@ -514,6 +535,44 @@ github.com/testcontainers/testcontainers-go/wait
 # github.com/testcontainers/testcontainers-go/modules/postgres v0.45.0
 ## explicit; go 1.26.0
 github.com/testcontainers/testcontainers-go/modules/postgres
+# github.com/tetratelabs/wazero v1.12.0
+## explicit; go 1.25.0
+github.com/tetratelabs/wazero
+github.com/tetratelabs/wazero/api
+github.com/tetratelabs/wazero/experimental
+github.com/tetratelabs/wazero/experimental/sys
+github.com/tetratelabs/wazero/imports/emscripten
+github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1
+github.com/tetratelabs/wazero/internal/descriptor
+github.com/tetratelabs/wazero/internal/emscripten
+github.com/tetratelabs/wazero/internal/engine/interpreter
+github.com/tetratelabs/wazero/internal/engine/wazevo
+github.com/tetratelabs/wazero/internal/engine/wazevo/backend
+github.com/tetratelabs/wazero/internal/engine/wazevo/backend/isa/amd64
+github.com/tetratelabs/wazero/internal/engine/wazevo/backend/isa/arm64
+github.com/tetratelabs/wazero/internal/engine/wazevo/backend/regalloc
+github.com/tetratelabs/wazero/internal/engine/wazevo/frontend
+github.com/tetratelabs/wazero/internal/engine/wazevo/ssa
+github.com/tetratelabs/wazero/internal/engine/wazevo/wazevoapi
+github.com/tetratelabs/wazero/internal/expctxkeys
+github.com/tetratelabs/wazero/internal/filecache
+github.com/tetratelabs/wazero/internal/ieee754
+github.com/tetratelabs/wazero/internal/internalapi
+github.com/tetratelabs/wazero/internal/leb128
+github.com/tetratelabs/wazero/internal/moremath
+github.com/tetratelabs/wazero/internal/platform
+github.com/tetratelabs/wazero/internal/sock
+github.com/tetratelabs/wazero/internal/sys
+github.com/tetratelabs/wazero/internal/sysfs
+github.com/tetratelabs/wazero/internal/u32
+github.com/tetratelabs/wazero/internal/u64
+github.com/tetratelabs/wazero/internal/version
+github.com/tetratelabs/wazero/internal/wasip1
+github.com/tetratelabs/wazero/internal/wasm
+github.com/tetratelabs/wazero/internal/wasm/binary
+github.com/tetratelabs/wazero/internal/wasmdebug
+github.com/tetratelabs/wazero/internal/wasmruntime
+github.com/tetratelabs/wazero/sys
 # github.com/theory/jsonpath v0.12.3
 ## explicit; go 1.23
 github.com/theory/jsonpath
@@ -725,6 +784,10 @@ golang.org/x/sys/windows/registry
 # golang.org/x/text v0.45.0
 ## explicit; go 1.26.0
 golang.org/x/text/cases
+golang.org/x/text/encoding
+golang.org/x/text/encoding/internal
+golang.org/x/text/encoding/internal/identifier
+golang.org/x/text/encoding/unicode
 golang.org/x/text/feature/plural
 golang.org/x/text/internal
 golang.org/x/text/internal/catmsg
@@ -734,6 +797,7 @@ golang.org/x/text/internal/language/compact
 golang.org/x/text/internal/number
 golang.org/x/text/internal/stringset
 golang.org/x/text/internal/tag
+golang.org/x/text/internal/utf8internal
 golang.org/x/text/language
 golang.org/x/text/message
 golang.org/x/text/message/catalog

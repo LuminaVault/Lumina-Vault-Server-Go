@@ -3,6 +3,9 @@
 # (parity/seed/ingestion.sql). Everything here runs on staging with a new user.
 module: ingestion
 smoke: true
+# Go labels a new item multimodal-v3, so that results from before the files were read
+# are not reused; Swift stays on v2.
+ignore: ["$.items[*].pipelineVersion", "$.batches[*].items[*].pipelineVersion", "snapshot:ingestion_items.pipeline_version"]
 steps:
   - {name: list starts empty, as: ing_new, request: {method: GET, path: /v1/ingestions}}
   - name: create a file batch

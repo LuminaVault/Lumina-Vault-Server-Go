@@ -182,7 +182,7 @@ func TestKnownMimesMapToExpectedFilenames(t *testing.T) {
 	for m, want := range map[string]string{
 		"audio/m4a": "audio.m4a", "audio/x-m4a": "audio.m4a", "audio/mp4": "audio.mp4", "audio/wav": "audio.wav",
 		"audio/x-wav": "audio.wav", "audio/mpeg": "audio.mp3", "audio/mpga": "audio.mpga", "audio/webm": "audio.webm",
-		"audio/flac": "audio.flac",
+		"audio/flac": "audio.flac", "audio/mp3": "audio.mp3", "audio/aac": "audio.aac",
 	} {
 		require.Equal(t, want, audioFilename(m), m)
 	}

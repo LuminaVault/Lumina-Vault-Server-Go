@@ -270,6 +270,81 @@ func TestWorkerDefersThenBlocksAfterThreeAttempts(t *testing.T) {
 	require.Equal(t, "attention", we.batchState(b.ID))
 }
 
+// A file nobody can read fails at once with its reason: trying again would not help,
+// and there must be no memory about something that was never read.
+func TestWorkerFailsAnUnreadableFileAtOnce(t *testing.T) {
+	we := setupWorker(t)
+	we.proc.err = &ingestion.UnreadableError{Reason: "Video files are not supported yet."}
+	b := we.queuedFile(alice, "unreadable")
+	id := b.Items[0].ID
+
+	require.True(t, we.processNext())
+
+	r := we.item(id)
+	require.Equal(t, "failed", r.state)
+	require.Equal(t, 1, r.attempts)
+	require.Equal(t, "Video files are not supported yet.", *r.errMsg)
+	require.Nil(t, r.next)
+	require.Nil(t, r.lease)
+	require.Nil(t, r.memory)
+	require.Equal(t, []string{"state_changed:queued", "terminal:failed"}, we.events(id))
+	require.Len(t, we.push.calls, 1)
+}
+
+// A file that takes the server down with it never reaches the retry limit in the usual
+// way. Its lease runs out each time, so the limit has to hold there too.
+func TestAFileThatKeepsCrashingTheServerIsGivenUp(t *testing.T) {
+	we := setupWorker(t)
+	b := we.queuedFile(alice, "crasher")
+	id := b.Items[0].ID
+	_, err := we.pool.Exec(context.Background(), `UPDATE ingestion_items SET state = 'extracting', attempts = 3,
+		lease_expires_at = now() - interval '1 second' WHERE id = $1`, id)
+	require.NoError(t, err)
+
+	require.False(t, we.processNext(), "nothing left to claim")
+
+	r := we.item(id)
+	require.Equal(t, "failed", r.state)
+	require.Equal(t, "We could not finish reading this file, so we stopped trying.", *r.errMsg)
+	require.Nil(t, r.lease)
+	require.Empty(t, we.proc.sources)
+	require.Equal(t, []string{"state_changed:queued", "terminal:failed"}, we.events(id))
+	require.Len(t, we.push.calls, 1)
+	require.Equal(t, "attention", we.batchState(b.ID))
+}
+
+// An upload from just before v3 went live carries the old label but gets no old result.
+func TestAnItemQueuedBeforeV3GetsNoOldAnalysis(t *testing.T) {
+	we := setupWorker(t)
+	first := we.queuedFile(alice, "same bytes")
+	require.True(t, we.processNext())
+	second := we.queuedFile(alice, "same bytes")
+	_, err := we.pool.Exec(context.Background(), `UPDATE ingestion_items SET pipeline_version = 'multimodal-v2',
+		state = CASE WHEN id = $1 THEN 'completed' ELSE state END WHERE id IN ($1, $2)`, first.Items[0].ID, second.Items[0].ID)
+	require.NoError(t, err)
+
+	require.True(t, we.processNext())
+
+	require.Nil(t, we.item(second.Items[0].ID).reusedFrom)
+	require.Len(t, we.proc.sources, 2)
+}
+
+// Before v3 the model saw only a file's path, so what it wrote about the same bytes
+// cannot be trusted and is not copied.
+func TestWorkerDoesNotReuseAnAnalysisFromBeforeFilesWereRead(t *testing.T) {
+	we := setupWorker(t)
+	first := we.queuedFile(alice, "same bytes")
+	require.True(t, we.processNext())
+	_, err := we.pool.Exec(context.Background(), `UPDATE ingestion_items SET state = 'completed', pipeline_version = 'multimodal-v2' WHERE id = $1`, first.Items[0].ID)
+	require.NoError(t, err)
+
+	second := we.queuedFile(alice, "same bytes")
+	require.True(t, we.processNext())
+
+	require.Nil(t, we.item(second.Items[0].ID).reusedFrom)
+	require.Len(t, we.proc.sources, 2)
+}
+
 // The three capability gates block before the processor runs.
 func TestWorkerCapabilityGates(t *testing.T) {
 	unsupported, yes := hermescaps.Unsupported, true

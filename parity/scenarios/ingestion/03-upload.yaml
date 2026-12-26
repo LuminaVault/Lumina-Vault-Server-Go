@@ -1,6 +1,8 @@
 # PUT chunks and POST complete on seeded items (b1, ann). Chunks live in
 # tmp/ingestion/<ITEM> under the tenant root, the assembled file in raw/.
 module: ingestion
+# Snapshots hold the rows other scenarios created: Go labels those multimodal-v3, Swift v2.
+ignore: ["snapshot:ingestion_items.pipeline_version"]
 steps:
   # Bad requests, in the order Swift checks them.
   - {name: bad batch id, as: ing_ann, request: {method: PUT, path: /v1/ingestions/nope/items/1A6E4000-0000-4000-8000-000000000001/chunks/0, raw: x}}

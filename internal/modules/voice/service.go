@@ -35,13 +35,19 @@ type service struct {
 	usage    *usagemeter.Meter
 	recorder usageRecorder
 	log      *slog.Logger
+	// followCaller stops the upstream call when the caller's context ends.
+	followCaller bool
 }
 
 // transcribe leaves exactly one usage event per attempt, success or not: metering only
 // what worked makes a failing provider look like a drop in demand. A caller who hangs
 // up doesn't cancel it, since Swift's handler runs on.
 func (s *service) transcribe(ctx context.Context, audio []byte, mime string, tenant uuid.UUID, channel *string) (TranscribeResponse, error) {
+	callCtx := ctx
 	ctx = context.WithoutCancel(ctx)
+	if !s.followCaller {
+		callCtx = ctx
+	}
 	a := attempt{
 		tenant: tenant, occurredAt: time.Now(), channel: sanitizedChannel(channel), audioBytes: int64(len(audio)),
 	}
@@ -50,7 +56,7 @@ func (s *service) transcribe(ctx context.Context, audio []byte, mime string, ten
 		s.meter(ctx, a, outcomeNoProvider, 0, nil, "")
 		return TranscribeResponse{}, errNoProvider
 	}
-	result, err := s.reg.active.transcribe(ctx, audio, mime)
+	result, err := s.reg.active.transcribe(callCtx, audio, mime)
 	if err != nil {
 		s.log.ErrorContext(ctx, "transcribe provider error", "error", err)
 		var pe *providerError
