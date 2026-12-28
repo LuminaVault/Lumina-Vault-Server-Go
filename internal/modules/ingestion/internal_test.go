@@ -76,6 +76,8 @@ func TestQuotaFromConfigKeepsLapsedAtZero(t *testing.T) {
 	require.EqualValues(t, 3, *q.Limits.Ultimate)
 	require.EqualValues(t, 4, *q.Limits.Free)
 	require.Zero(t, *q.Limits.Lapsed)
+	require.False(t, q.BillingEnforced)
+	require.True(t, QuotaFromConfig(config.Config{BillingEnforcementEnabled: "true"}).BillingEnforced)
 }
 
 func TestParseRange(t *testing.T) {

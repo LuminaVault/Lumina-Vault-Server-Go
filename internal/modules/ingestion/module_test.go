@@ -56,6 +56,11 @@ type env struct {
 // setup seeds parity's rows. free is what the injected disk reports.
 func setup(t *testing.T, free int64) env {
 	t.Helper()
+	return setupQuota(t, free, ingestion.Quota{Limits: ingestion.DefaultLimits(), Enabled: true})
+}
+
+func setupQuota(t *testing.T, free int64, quota ingestion.Quota) env {
+	t.Helper()
 	ctx := context.Background()
 	pool := dbtest.Postgres(t)
 	require.NoError(t, migrations.Up(ctx, pool, migrations.SQL()))
@@ -71,8 +76,7 @@ func setup(t *testing.T, free int64) env {
 			return diskguard.Space{FreeBytes: free, TotalBytes: 100 * gib}, nil
 		},
 	})
-	m := ingestion.New(pool, auth.Identify(keys, auth.PGUsers(pool)), ratelimit.NewStore(), paths, guard,
-		ingestion.Quota{Limits: ingestion.DefaultLimits(), Enabled: true})
+	m := ingestion.New(pool, auth.Identify(keys, auth.PGUsers(pool)), ratelimit.NewStore(), paths, guard, quota)
 	e := httpserver.New(config.Config{}, httpserver.Deps{
 		Auth:    auth.Middleware(keys, auth.PGUsers(pool)),
 		Modules: []httpserver.Module{m},
@@ -547,6 +551,44 @@ func TestWhatATenantStoresCountsAgainstTheCeiling(t *testing.T) {
 	require.Equal(t, http.StatusRequestEntityTooLarge, r.code)
 	require.JSONEq(t, `{"error":{"message":"storage quota exceeded: 99.0 GiB of 100.0 GiB used"}}`, string(r.body))
 	require.Equal(t, http.StatusOK, create(pam, "1073741824").code)
+}
+
+// The ceiling follows the tier the plan page shows, not the stored column alone:
+// an override raises it, and a lapsed plan is only stopped while billing is enforced.
+func TestLapsedPlanCeiling(t *testing.T) {
+	zed := uuid.MustParse("1A6E0000-0000-4000-8000-0000000000A3") // seeded as lapsed
+	const refusedEmpty = `{"error":{"message":"storage quota exceeded: 0 B of 0 B used"}}`
+	for _, c := range []struct {
+		name            string
+		tier, override  string
+		billingEnforced bool
+		size            string
+		wantCode        int
+		wantBody        string
+	}{
+		{"lapsed, billing on", "lapsed", "none", true, "1", http.StatusRequestEntityTooLarge, refusedEmpty},
+		{"archived, billing on", "archived", "none", true, "1", http.StatusRequestEntityTooLarge, refusedEmpty},
+		{"lapsed with an override, billing on", "lapsed", "ultimate", true, "1", http.StatusOK, ""},
+		{"lapsed with an override, billing off", "lapsed", "ultimate", false, "1", http.StatusOK, ""},
+		{"lapsed, billing off", "lapsed", "none", false, "1073741824", http.StatusOK, ""},
+		{"archived, billing off", "archived", "none", false, "1", http.StatusOK, ""},
+		{
+			"lapsed, billing off, over the free ceiling", "lapsed", "none", false, "1073741825", http.StatusRequestEntityTooLarge,
+			`{"error":{"message":"storage quota exceeded: 0 B of 1.0 GiB used"}}`,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v := setupQuota(t, plentyOfDisk, ingestion.Quota{Limits: ingestion.DefaultLimits(), Enabled: true, BillingEnforced: c.billingEnforced})
+			_, err := v.pool.Exec(context.Background(), `UPDATE users SET tier = $2, tier_override = $3 WHERE id = $1`, zed, c.tier, c.override)
+			require.NoError(t, err)
+			r := v.do(zed, http.MethodPost, "/v1/ingestions",
+				`{"items":[{"kind":"file","fileName":"a.txt","contentType":"text/plain","sizeBytes":`+c.size+`}]}`)
+			require.Equal(t, c.wantCode, r.code, string(r.body))
+			if c.wantBody != "" {
+				require.JSONEq(t, c.wantBody, string(r.body))
+			}
+		})
+	}
 }
 
 // A database Swift migrated (parity) has no vault_trash: the quota still works,

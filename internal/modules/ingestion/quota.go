@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"lumina/internal/config"
+	"lumina/internal/entitlement"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,7 +25,7 @@ func DefaultLimits() Limits {
 	return Limits{Trial: bytes(5 * gib), Pro: bytes(100 * gib), Ultimate: bytes(1024 * gib), Lapsed: bytes(0), Free: bytes(gib)}
 }
 
-// For is Limits.bytes(for:) over users.tier. Text that is no UserTier reads as
+// For is Limits.bytes(for:) over a tier. Text that is no UserTier reads as
 // lapsed (User.tierEnum).
 func (l Limits) For(tier string) *int64 {
 	switch tier {
@@ -55,12 +56,16 @@ func LimitFrom(configured int64) *int64 {
 type Quota struct {
 	Limits  Limits
 	Enabled bool
+	// BillingEnforced is billing.enforcementEnabled. While it is off, a lapsed or
+	// archived plan stores as much as a free one instead of nothing.
+	BillingEnforced bool
 }
 
 // QuotaFromConfig reads storage.quota.*. lapsed isn't configurable, as in Swift.
 func QuotaFromConfig(cfg config.Config) Quota {
 	return Quota{
-		Enabled: cfg.StorageQuotaEnabled,
+		Enabled:         cfg.StorageQuotaEnabled,
+		BillingEnforced: entitlement.EnforcementEnabled(cfg.BillingEnforcementEnabled),
 		Limits: Limits{
 			Trial:    LimitFrom(cfg.StorageQuotaTrialBytes),
 			Pro:      LimitFrom(cfg.StorageQuotaProBytes),
@@ -69,6 +74,17 @@ func QuotaFromConfig(cfg config.Config) Quota {
 			Free:     LimitFrom(cfg.StorageQuotaFreeBytes),
 		},
 	}
+}
+
+// ceiling is the limit for the tier the plan page shows (users.tier with
+// tier_override folded in). Swift read users.tier alone, so an account with an
+// override, or any lapsed one while billing was off, could store nothing.
+func (q Quota) ceiling(tier, override string) *int64 {
+	effective := entitlement.EffectiveTier(tier, override)
+	if !q.BillingEnforced && (effective == "lapsed" || effective == "archived") {
+		effective = "free"
+	}
+	return q.Limits.For(effective)
 }
 
 // usedBytes is what the tenant stores: its vault files plus its trash, which
@@ -95,11 +111,11 @@ func (m *Module) usedBytes(ctx context.Context, tenant uuid.UUID) (int64, error)
 }
 
 // quotaDenied is StorageQuotaService.check; it returns what the message needs.
-func (m *Module) quotaDenied(ctx context.Context, tenant uuid.UUID, tier string, incoming int64) (used, limit int64, denied bool, err error) {
+func (m *Module) quotaDenied(ctx context.Context, tenant uuid.UUID, tier, override string, incoming int64) (used, limit int64, denied bool, err error) {
 	if !m.quota.Enabled {
 		return 0, 0, false, nil
 	}
-	ceiling := m.quota.Limits.For(tier)
+	ceiling := m.quota.ceiling(tier, override)
 	if ceiling == nil {
 		return 0, 0, false, nil
 	}

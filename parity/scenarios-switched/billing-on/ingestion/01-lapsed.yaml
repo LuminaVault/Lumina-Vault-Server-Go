@@ -1,0 +1,10 @@
+# BILLING_ENFORCEMENT_ENABLED=true: a lapsed plan may not add files. With billing off Go
+# lets it store as much as a free plan and Swift still refuses, so TestLapsedPlanCeiling
+# in internal/modules/ingestion covers that.
+module: ingestion
+steps:
+  - {name: lapsed cannot grow, as: ing_zed, request: {method: POST, path: /v1/ingestions, json: {items: [{kind: file, fileName: a.txt, contentType: text/plain, sizeBytes: 1}]}}}
+  - {name: quota beats an unknown space, as: ing_zed, request: {method: POST, path: /v1/ingestions, json: {spaceID: 00000000-0000-4000-8000-000000000000, items: [{kind: file, sizeBytes: 1}]}}}
+  - name: neither was saved
+    as: ing_zed
+    request: {method: GET, path: /v1/ingestions}

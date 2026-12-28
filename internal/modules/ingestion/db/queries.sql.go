@@ -578,12 +578,17 @@ func (q *Queries) SpaceSlug(ctx context.Context, arg SpaceSlugParams) (string, e
 }
 
 const userTier = `-- name: UserTier :one
-SELECT tier FROM users WHERE id = $1 LIMIT 1
+SELECT tier, tier_override FROM users WHERE id = $1 LIMIT 1
 `
 
-func (q *Queries) UserTier(ctx context.Context, id uuid.UUID) (string, error) {
+type UserTierRow struct {
+	Tier         string
+	TierOverride string
+}
+
+func (q *Queries) UserTier(ctx context.Context, id uuid.UUID) (UserTierRow, error) {
 	row := q.db.QueryRow(ctx, userTier, id)
-	var tier string
-	err := row.Scan(&tier)
-	return tier, err
+	var i UserTierRow
+	err := row.Scan(&i.Tier, &i.TierOverride)
+	return i, err
 }

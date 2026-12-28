@@ -41,11 +41,11 @@ func (m *Module) create(c *echo.Context) error {
 	if batchBytes > maxBatchBytes {
 		return wire.NewError(http.StatusRequestEntityTooLarge, "batch exceeds 5 GiB")
 	}
-	tier, err := m.tenantTier(ctx, acc.VaultID)
+	tier, override, err := m.tenantTier(ctx, acc.VaultID)
 	if err != nil {
 		return err
 	}
-	used, limit, denied, err := m.quotaDenied(ctx, acc.VaultID, tier, batchBytes)
+	used, limit, denied, err := m.quotaDenied(ctx, acc.VaultID, tier, override, batchBytes)
 	if err != nil {
 		return err
 	}
@@ -116,12 +116,12 @@ func declaredBytes(items []createItemRequest) int64 {
 
 // tenantTier is User.find(tenantID)?.tierEnum ?? .trial. A team vault's id is no
 // user, so it reads as trial.
-func (m *Module) tenantTier(ctx context.Context, tenant uuid.UUID) (string, error) {
-	tier, err := m.q.UserTier(ctx, tenant)
+func (m *Module) tenantTier(ctx context.Context, tenant uuid.UUID) (tier, override string, err error) {
+	row, err := m.q.UserTier(ctx, tenant)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "trial", nil
+		return "trial", "none", nil
 	}
-	return tier, err
+	return row.Tier, row.TierOverride, err
 }
 
 // validateItem is MultimodalIngestionService.validate.
