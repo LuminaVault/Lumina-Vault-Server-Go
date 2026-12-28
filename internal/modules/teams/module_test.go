@@ -76,7 +76,7 @@ type fakeSender struct {
 
 type sent struct{ to, team, inviter, token string }
 
-func (f *fakeSender) Send(_ context.Context, to, team, inviter, token string, _ time.Time) error {
+func (f *fakeSender) Send(_ context.Context, _ uuid.UUID, to, team, inviter, token string, _ time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
@@ -490,7 +490,7 @@ func TestInviteWithFailingResend(t *testing.T) {
 		APIKey: "re_test_not_real", FromAddress: "team@parity.test", ReplyTo: "help@parity.test",
 		BaseURL: "https://app.parity.test", Endpoint: stub.URL, Client: stub.Client(), Log: slog.Default(),
 	}
-	err := rs.Send(context.Background(), "a@parity.test", "A <Team>", "olga", "TOKEN", time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC))
+	err := rs.Send(context.Background(), uuid.New(), "a@parity.test", "A <Team>", "olga", "TOKEN", time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC))
 	require.ErrorContains(t, err, "team invitation email failed")
 	require.Equal(t, "Bearer re_test_not_real", authz)
 	require.Equal(t, "olga invited you to A <Team> on LuminaVault", got["subject"])
@@ -500,7 +500,7 @@ func TestInviteWithFailingResend(t *testing.T) {
 	require.Equal(t, []any{"a@parity.test"}, got["to"])
 
 	unconfigured := teams.NewSender(teams.SenderConfig{Kind: "Resend"}, slog.Default())
-	require.ErrorContains(t, unconfigured.Send(context.Background(), "a", "b", "c", "d", time.Now()), "team invitation email is not configured")
+	require.ErrorContains(t, unconfigured.Send(context.Background(), uuid.New(), "a", "b", "c", "d", time.Now()), "team invitation email is not configured")
 
 	v.sender.err = errors.New("boom")
 	r := v.do(adam, http.MethodPost, "/v1/teams/"+alpha+"/invitations", `{"email":"x@parity.test","vaultGrants":{"`+alphaMain+`":{"role":"viewer","canUseAI":false}}}`)

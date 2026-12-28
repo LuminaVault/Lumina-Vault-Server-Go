@@ -15,6 +15,7 @@ import (
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -166,12 +167,20 @@ func Handler(cfg config.Config, e *echo.Echo) http.Handler {
 }
 
 // spanName renames the otelhttp server span to "METHOD /route/:param" once
-// Echo has matched the route (otelecho has no Echo v5 release).
+// Echo has matched the route (otelecho has no Echo v5 release). It also replaces
+// the span's url.path when that holds a secret (loggedPath): otelhttp records it
+// before the route is known.
 func spanName() echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
-			if span := trace.SpanFromContext(c.Request().Context()); span.IsRecording() && c.Path() != "" {
-				span.SetName(c.Request().Method + " " + c.Path())
+			if span := trace.SpanFromContext(c.Request().Context()); span.IsRecording() {
+				if c.Path() != "" {
+					span.SetName(c.Request().Method + " " + c.Path())
+				}
+				path := c.Request().URL.Path
+				if safe := loggedPath(c.Path(), path); safe != path {
+					span.SetAttributes(attribute.String("url.path", safe))
+				}
 			}
 			return next(c)
 		}

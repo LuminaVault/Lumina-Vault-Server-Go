@@ -10,6 +10,7 @@ import (
 	"lumina/internal/achievementsink"
 	"lumina/internal/apns"
 	"lumina/internal/auth"
+	"lumina/internal/authservice"
 	linkcapture "lumina/internal/capture"
 	"lumina/internal/chunkindex"
 	"lumina/internal/config"
@@ -256,6 +257,7 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 			teams.New(pool, identify, limits, paths, teams.NewSender(teams.SenderConfig{
 				Kind: cfg.EmailKind, APIKey: cfg.EmailResendAPIKey, FromAddress: cfg.EmailFromAddress,
 				ReplyTo: cfg.EmailReplyTo, BaseURL: cfg.TeamInviteBaseURL,
+				ShowLink: authservice.LocalEnvironment(cfg.LVEnvironment),
 			}, slog.Default().With("module", "teams"))),
 			meModule,
 			dashboardModule,

@@ -7,17 +7,21 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"lumina/internal/ids"
 	"lumina/internal/wire"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Sender delivers an invitation token: Swift's TeamInvitationSending
 // (Sources/App/Teams/TeamInvitationSender.swift). The token is never returned
-// to the inviter; it only travels in the email (or the dev log line).
+// to the inviter; it only travels in the email (or the log line on a local
+// machine, see SenderConfig.ShowLink).
 type Sender interface {
-	Send(ctx context.Context, to, teamName, inviterName, token string, expiresAt time.Time) error
+	Send(ctx context.Context, teamID uuid.UUID, to, teamName, inviterName, token string, expiresAt time.Time) error
 }
 
 // resendTimeout is URLSession.shared's default request timeout.
@@ -28,6 +32,9 @@ const resendTimeout = 60 * time.Second
 // team.invite.base.url).
 type SenderConfig struct {
 	Kind, APIKey, FromAddress, ReplyTo, BaseURL string
+	// ShowLink lets the logging sender write the invitation link. Only for a
+	// local environment.
+	ShowLink bool
 }
 
 // NewSender is makeTeamInvitationSender: "resend" (any case) sends through
@@ -43,7 +50,7 @@ func NewSender(cfg SenderConfig, log *slog.Logger) Sender {
 			Endpoint: "https://api.resend.com/emails", Client: &http.Client{Timeout: resendTimeout}, Log: log,
 		}
 	}
-	return LoggingSender{BaseURL: base, Log: log}
+	return LoggingSender{BaseURL: base, Log: log, ShowLink: cfg.ShowLink}
 }
 
 // inviteURL is baseURL.appendingPathComponent("invitations").appendingPathComponent(token).
@@ -58,12 +65,21 @@ func inviteURL(base, token string) string {
 func swiftDate(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05 +0000") }
 
 // LoggingSender is LoggingTeamInvitationSender (email.kind=logging, the default).
+// Swift always wrote the link; here it needs ShowLink, and otherwise the line
+// names only the team and the address's domain.
 type LoggingSender struct {
-	BaseURL string
-	Log     *slog.Logger
+	BaseURL  string
+	Log      *slog.Logger
+	ShowLink bool
 }
 
-func (s LoggingSender) Send(_ context.Context, to, teamName, inviterName, token string, expiresAt time.Time) error {
+func (s LoggingSender) Send(_ context.Context, teamID uuid.UUID, to, teamName, inviterName, token string, expiresAt time.Time) error {
+	if !s.ShowLink {
+		_, domain, _ := strings.Cut(to, "@")
+		s.Log.Warn(fmt.Sprintf("team invitation not sent, email is not configured: teamID=%s to=@%s expires=%s",
+			ids.Upper(teamID), domain, swiftDate(expiresAt)))
+		return nil
+	}
 	s.Log.Warn(fmt.Sprintf("team invitation (dev only): to=%s team=%s inviter=%s url=%s expires=%s",
 		to, teamName, inviterName, inviteURL(s.BaseURL, token), swiftDate(expiresAt)))
 	return nil
@@ -82,7 +98,7 @@ var (
 	errEmailFailed        = wire.NewError(http.StatusBadGateway, "team invitation email failed")
 )
 
-func (s *ResendSender) Send(ctx context.Context, to, teamName, inviterName, token string, expiresAt time.Time) error {
+func (s *ResendSender) Send(ctx context.Context, _ uuid.UUID, to, teamName, inviterName, token string, expiresAt time.Time) error {
 	if s.APIKey == "" || s.FromAddress == "" {
 		return errEmailNotConfigured
 	}
