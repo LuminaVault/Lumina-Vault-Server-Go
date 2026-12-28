@@ -77,7 +77,7 @@ ORDER BY edge.id, evidence.created_at LIMIT 200;
 SELECT * FROM ingestion_items WHERE source_token_hash = $1 LIMIT 1;
 
 -- name: UserTier :one
-SELECT tier FROM users WHERE id = $1 LIMIT 1;
+SELECT tier, tier_override FROM users WHERE id = $1 LIMIT 1;
 
 -- name: SpaceSlug :one
 SELECT slug FROM spaces WHERE tenant_id = $1 AND id = $2 LIMIT 1;
