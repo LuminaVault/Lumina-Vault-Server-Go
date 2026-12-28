@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // TrashEntry is a vault_trash row: one deleted file, renamed into the tenant's
@@ -81,6 +83,74 @@ func MoveFileToTrash(rawRoot, target, name string) (moved bool, err error) {
 // there is nothing to restore. If the insert fails, the file stays in the
 // trash under its unique name, so nothing is lost, and the error says where.
 func (s *Store) Trash(ctx context.Context, rawRoot, target string, row *VaultFile, deletedBy *uuid.UUID, now time.Time) (*TrashEntry, error) {
+	e := newTrashEntry(row, deletedBy, now)
+	moved, err := MoveFileToTrash(rawRoot, target, e.TrashName)
+	if err != nil || !moved {
+		return nil, err
+	}
+	touchDelete(row.TenantID, deletedBy)
+	if err := insertTrash(ctx, s.pool, e); err != nil {
+		return nil, fmt.Errorf("vault_trash insert (file kept as %s): %w", e.TrashName, err)
+	}
+	return e, nil
+}
+
+// ErrNoteChanged is TrashNote's answer when the row was moved, saved or deleted
+// after it was read. Nothing was done; read it again.
+var ErrNoteChanged = errors.New("the note changed while it was being deleted")
+
+// TrashNote deletes row whole or not at all: the file at target moves to the
+// trash, vault_trash records it, and the row and its memory go. On an error the
+// file is where it was and the database is unchanged. An empty target means the
+// file no longer exists: the row and memory go, with nothing to restore.
+//
+// Trash is the older, looser step behind a single delete, which removes the row
+// even when the file could not move.
+func (s *Store) TrashNote(ctx context.Context, rawRoot, target string, row *VaultFile, deletedBy *uuid.UUID, now time.Time) error {
+	e := newTrashEntry(row, deletedBy, now)
+	trashed := appendingPath(rawRoot, e.TrashName)
+	moved := false
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if target != "" {
+			if err := insertTrash(ctx, tx, e); err != nil {
+				return err
+			}
+		}
+		// Before the row: the foreign key would only set the memory's source to NULL.
+		if _, err := tx.Exec(ctx, `DELETE FROM memories WHERE tenant_id = $1 AND source_vault_file_id = $2`,
+			row.TenantID, row.ID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM vault_files WHERE id = $1 AND path = $2 AND updated_at IS NOT DISTINCT FROM $3`,
+			row.ID, row.Path, row.UpdatedAt)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNoteChanged
+		}
+		// Last, so that only a failed commit has to move the file back.
+		if target != "" {
+			if err := moveItem(target, trashed); err != nil {
+				return err
+			}
+			moved = true
+		}
+		return nil
+	})
+	if err != nil {
+		if moved {
+			err = errors.Join(err, moveItem(trashed, target))
+		}
+		return fmt.Errorf("trash note: %w", err)
+	}
+	if moved {
+		touchDelete(row.TenantID, deletedBy)
+	}
+	return nil
+}
+
+func newTrashEntry(row *VaultFile, deletedBy *uuid.UUID, now time.Time) *TrashEntry {
 	e := &TrashEntry{
 		ID:              uuid.New(),
 		TenantID:        row.TenantID,
@@ -96,27 +166,32 @@ func (s *Store) Trash(ctx context.Context, rawRoot, target string, row *VaultFil
 		DeletedAt:       now,
 	}
 	e.TrashName = TrashName(e.ID, row.Path, now)
-	moved, err := MoveFileToTrash(rawRoot, target, e.TrashName)
-	if err != nil || !moved {
-		return nil, err
-	}
+	return e
+}
+
+func touchDelete(tenant uuid.UUID, deletedBy *uuid.UUID) {
 	actor := ""
 	if deletedBy != nil {
 		actor = ids.Upper(*deletedBy)
 	}
-	vaultgit.Touch(row.TenantID, "delete", actor, "")
-	metadata, err := encodeColumn(row.Metadata)
-	if err == nil {
-		_, err = s.pool.Exec(ctx, `INSERT INTO vault_trash (id, tenant_id, vault_file_id, space_id, original_path,
+	vaultgit.Touch(tenant, "delete", actor, "")
+}
+
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func insertTrash(ctx context.Context, db execer, e *TrashEntry) error {
+	metadata, err := encodeColumn(e.Metadata)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(ctx, `INSERT INTO vault_trash (id, tenant_id, vault_file_id, space_id, original_path,
 			trash_name, content_type, size_bytes, sha256, metadata, created_by_user_id, deleted_by_user_id, deleted_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13)`,
-			e.ID, e.TenantID, e.VaultFileID, e.SpaceID, e.OriginalPath, e.TrashName, e.ContentType,
-			e.SizeBytes, e.SHA256, metadata, e.CreatedByUserID, e.DeletedByUserID, e.DeletedAt)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("vault_trash insert (file kept as %s): %w", e.TrashName, err)
-	}
-	return e, nil
+		e.ID, e.TenantID, e.VaultFileID, e.SpaceID, e.OriginalPath, e.TrashName, e.ContentType,
+		e.SizeBytes, e.SHA256, metadata, e.CreatedByUserID, e.DeletedByUserID, e.DeletedAt)
+	return err
 }
 
 const trashColumns = `id, tenant_id, vault_file_id, space_id, original_path, trash_name, content_type,

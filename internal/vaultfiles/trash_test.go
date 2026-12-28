@@ -197,3 +197,71 @@ func TestRestoredPath(t *testing.T) {
 	require.Equal(t, "notes-restored", vaultfiles.RestoredPath("notes", 1))
 	require.Equal(t, "d.x/.env-restored", vaultfiles.RestoredPath("d.x/.env", 1), "a leading dot is not an extension")
 }
+
+// TrashNote changes the file and the database together or not at all.
+func TestTrashNote(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	raw := f.paths.Raw(alice)
+	require.NoError(t, os.MkdirAll(raw, 0o755))
+	seed := func(t *testing.T, name string) (*vaultfiles.VaultFile, string) {
+		id := f.upsert(t, vaultfiles.UpsertParams{Path: name, SizeBytes: 4, SHA256: "s"})
+		target := filepath.Join(raw, name)
+		write(t, target, "body")
+		return f.row(t, alice, id), target
+	}
+	unchanged := func(t *testing.T, row *vaultfiles.VaultFile, target string) {
+		require.NotNil(t, f.row(t, alice, row.ID))
+		require.FileExists(t, target)
+		list, err := f.store.ListTrash(ctx, alice)
+		require.NoError(t, err)
+		for _, e := range list {
+			require.NotEqual(t, row.ID, e.VaultFileID)
+		}
+	}
+
+	t.Run("moves the file and removes the row", func(t *testing.T) {
+		row, target := seed(t, "ok.md")
+		require.NoError(t, f.store.TrashNote(ctx, raw, target, row, &alice, deletedAt))
+		require.NoFileExists(t, target)
+		gone, err := f.store.FindByID(ctx, alice, row.ID)
+		require.NoError(t, err)
+		require.Nil(t, gone)
+		list, err := f.store.ListTrash(ctx, alice)
+		require.NoError(t, err)
+		require.Len(t, list, 1)
+		require.FileExists(t, filepath.Join(raw, list[0].TrashName))
+	})
+
+	t.Run("a file that can't move", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root moves everything")
+		}
+		row, target := seed(t, "stuck.md")
+		require.NoError(t, os.Chmod(raw, 0o555)) //nolint:gosec // a read-only folder
+		err := f.store.TrashNote(ctx, raw, target, row, &alice, deletedAt)
+		require.NoError(t, os.Chmod(raw, 0o755)) //nolint:gosec // as vaultpaths makes it
+		require.ErrorIs(t, err, os.ErrPermission)
+		unchanged(t, row, target)
+	})
+
+	t.Run("a row saved since it was read", func(t *testing.T) {
+		row, target := seed(t, "edited.md")
+		f.upsert(t, vaultfiles.UpsertParams{Path: "edited.md", SizeBytes: 5, SHA256: "newer"})
+		require.ErrorIs(t, f.store.TrashNote(ctx, raw, target, row, &alice, deletedAt), vaultfiles.ErrNoteChanged)
+		unchanged(t, row, target)
+	})
+
+	t.Run("a commit that fails puts the file back", func(t *testing.T) {
+		row, target := seed(t, "late.md")
+		for _, sql := range []string{
+			`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`,
+			`CREATE CONSTRAINT TRIGGER refuse AFTER DELETE ON vault_files DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()`,
+		} {
+			_, err := f.pool.Exec(ctx, sql)
+			require.NoError(t, err)
+		}
+		require.ErrorContains(t, f.store.TrashNote(ctx, raw, target, row, &alice, deletedAt), "refused")
+		unchanged(t, row, target)
+	})
+}

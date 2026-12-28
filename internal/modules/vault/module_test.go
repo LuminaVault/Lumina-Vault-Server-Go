@@ -996,13 +996,13 @@ func TestVaultExport(t *testing.T) {
 		v.upload(u, "a.md", "# a")
 		require.NoError(t, os.Remove(filepath.Join(raw, v.upload(u, "b.md", "# b"))))
 	})
-	// Deleting a Space renames its folder and keeps its rows.
+	// Deleting a Space once renamed its folder and kept its rows; RepairDeletedSpaces
+	// clears those, but a vault may not have had it yet.
 	strict("only a deleted Space's folder left, with rows", false, func(t *testing.T, u uuid.UUID, raw string) {
 		id := v.space(u, "trips")
 		r := v.do(u, http.MethodPost, "/v1/vault/files?path=a.md&space_id="+id.String(), map[string]string{"Content-Type": "text/markdown"}, []byte("# a"))
 		require.Equal(t, http.StatusOK, r.code, string(r.body))
-		_, err := spaces.New(v.pool, v.module.paths, nil).Delete(context.Background(), u, u, id)
-		require.NoError(t, err)
+		v.oldSpaceDelete(u, id, "trips", time.Now())
 		entries, err := os.ReadDir(raw)
 		require.NoError(t, err)
 		require.Len(t, entries, 1)

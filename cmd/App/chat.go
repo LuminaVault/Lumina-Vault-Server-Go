@@ -167,8 +167,9 @@ func (a *agent) quickAssistant() (*chat.QuickAssistant, httpserver.Module) {
 	var appActions *chat.AppActions
 	if strings.EqualFold(a.cfg.ChatAppActionsEnabled, "true") {
 		appDeps := deps
-		appDeps.Spaces = spaces.New(a.pool, a.paths, a.identify)
-		appDeps.Files = vault.NewFiles(a.pool, a.paths)
+		files, spacesModule := vault.NewFiles(a.pool, a.paths), spaces.New(a.pool, a.paths, a.identify)
+		spacesModule.UseTrash(files)
+		appDeps.Spaces, appDeps.Files = spacesModule, files
 		appActions = &chat.AppActions{
 			Service: &quickassistant.Service{
 				Transport: a.stack.Transport, Model: a.cfg.HermesDefaultModel, Release: a.stack.Telemetry.Release,

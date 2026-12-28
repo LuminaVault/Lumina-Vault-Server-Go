@@ -9,6 +9,7 @@ import (
 	"lumina/internal/httpserver"
 	"lumina/internal/migrations"
 	"lumina/internal/modules/spaces"
+	"lumina/internal/modules/vault"
 	"lumina/internal/vaultpaths"
 	"lumina/parity/scenario"
 	"net/http"
@@ -54,6 +55,7 @@ func setup(t *testing.T) env {
 	}
 	paths := vaultpaths.Paths{Root: t.TempDir()}
 	m := spaces.New(pool, paths, auth.Identify(keys, auth.PGUsers(pool)))
+	m.UseTrash(vault.NewFiles(pool, paths))
 	e := httpserver.New(config.Config{}, httpserver.Deps{
 		Auth:    auth.Middleware(keys, auth.PGUsers(pool)),
 		Modules: []httpserver.Module{m},

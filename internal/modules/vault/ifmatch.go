@@ -104,6 +104,20 @@ func (l *pathLocks) lock(tenant uuid.UUID, path string) func() {
 	return mu.Unlock
 }
 
+// lockAll holds every stripe, in index order as lock2 takes them. It stops the
+// saves of all vaults, so hold it only for a moment. Like the other locks it
+// covers only what goes through these Files: another instance has its own.
+func (l *pathLocks) lockAll() func() {
+	for i := range l.stripes {
+		l.stripes[i].Lock()
+	}
+	return func() {
+		for i := range l.stripes {
+			l.stripes[i].Unlock()
+		}
+	}
+}
+
 // lock2 holds the stripes of two paths, for a move. The stripes are taken in
 // index order, and once when both paths share one, so two moves in opposite
 // directions can't deadlock and a move can't wait for itself.

@@ -22,6 +22,7 @@ var subcommands = map[string]bool{
 	"bootstrap-admin":              true,
 	"backfill-hermes-profiles":     true,
 	"backfill-vault-space-folders": true,
+	"repair-deleted-spaces":        true,
 }
 
 // parseArgs applies the Swift rule (Sources/App/App.swift): the first argument

@@ -21,8 +21,9 @@ import (
 // way cmd/App wires them.
 func appRig(t *testing.T) rig {
 	g := newRig(t)
-	g.deps.Spaces = spaces.New(g.pool, g.paths, nil)
-	g.deps.Files = vault.NewFiles(g.pool, g.paths)
+	files, spacesModule := vault.NewFiles(g.pool, g.paths), spaces.New(g.pool, g.paths, nil)
+	spacesModule.UseTrash(files)
+	g.deps.Spaces, g.deps.Files = spacesModule, files
 	return g
 }
 
@@ -313,9 +314,9 @@ func TestSpaceDeleteWaitsForTheCardThenDeletes(t *testing.T) {
 	require.Equal(t, StatusConfirmed, out.resolution.Status)
 	require.Equal(t, "Deleted the space “Drafts”.", out.resolution.Message)
 	require.Empty(t, g.spaceNames(w.user))
-	kept, err := filepath.Glob(filepath.Join(g.paths.Raw(w.user), "_deleted_*_drafts", "1.md"))
-	require.NoError(t, err)
-	require.Len(t, kept, 1, "the folder is renamed, so the notes stay on disk")
+	require.Equal(t, 1, g.count(`SELECT count(*) FROM vault_trash WHERE tenant_id = $1 AND original_path = 'drafts/1.md'`, w.user),
+		"the note can be restored")
+	require.Zero(t, g.count(`SELECT count(*) FROM vault_files WHERE tenant_id = $1`, w.user))
 	require.Equal(t, 1, g.count(`SELECT count(*) FROM vault_activity_events WHERE vault_id = $1 AND action = 'space.deleted'`, w.user))
 
 	again := w.confirm(result.Action.ID.UUID)
