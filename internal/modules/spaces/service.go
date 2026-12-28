@@ -2,10 +2,8 @@ package spaces
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"lumina/internal/modules/spaces/db"
-	"os"
-	"path/filepath"
 
 	"github.com/google/uuid"
 )
@@ -98,25 +96,20 @@ func (m *Module) Update(ctx context.Context, vault, actor, id uuid.UUID, in Upda
 	return toDTO(s, n), nil
 }
 
-// Delete removes the space and records space.deleted. The folder is renamed
-// to _deleted_<unix>_<slug>, so the notes in it stay on disk. It returns the
-// deleted space's name.
+// Delete sends the space's notes to the trash, where each can be restored, then
+// removes the space and records space.deleted. If a note can't go to the trash
+// it stops and the space stays: deleting again carries on with the rest. It
+// returns the deleted space's name.
 func (m *Module) Delete(ctx context.Context, vault, actor, id uuid.UUID) (string, error) {
 	s, _, err := m.load(ctx, vault, id)
 	if err != nil {
 		return "", err
 	}
-	// Soft-remove the folder so an accidental delete loses no notes.
-	folder := filepath.Join(m.paths.Raw(vault), s.Slug)
-	if _, err := os.Stat(folder); err == nil {
-		stamped := filepath.Join(m.paths.Raw(vault), fmt.Sprintf("_deleted_%d_%s", m.now().Unix(), s.Slug))
-		// FileManager.moveItem refuses an existing destination; rename(2) would replace an empty one.
-		if _, err := os.Lstat(stamped); err == nil {
-			return "", fmt.Errorf("spaces: %s already exists", stamped)
-		}
-		if err := os.Rename(folder, stamped); err != nil {
-			return "", err
-		}
+	if m.trash == nil {
+		return "", errors.New("spaces: delete needs UseTrash")
+	}
+	if err := m.trash.TrashSpace(ctx, vault, actor, id, s.Slug); err != nil {
+		return "", err
 	}
 	if err := m.q.DeleteSpace(ctx, db.DeleteSpaceParams{TenantID: vault, ID: id}); err != nil {
 		return "", err

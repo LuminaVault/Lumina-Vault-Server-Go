@@ -42,8 +42,20 @@ type Module struct {
 	activity *vaultactivity.Recorder
 	paths    vaultpaths.Paths
 	identify echo.MiddlewareFunc
+	trash    Trasher
 	now      func() time.Time
 }
+
+// Trasher sends every note of a space to the trash and sets its folder aside,
+// or fails and leaves what it could not move in place. *vault.Files satisfies it.
+type Trasher interface {
+	TrashSpace(ctx context.Context, vault, actor, space uuid.UUID, slug string) error
+}
+
+// UseTrash sets what Delete hands a space's notes to. Without it Delete
+// refuses. It is not an argument of New because the vault module is built from
+// this one. Call it before serving.
+func (m *Module) UseTrash(t Trasher) { m.trash = t }
 
 // New builds the module. identify is auth.Identify: vault access reads
 // X-Vault-ID before it requires identity (decisions.md D-identify).

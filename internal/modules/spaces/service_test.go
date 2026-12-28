@@ -114,7 +114,7 @@ func TestServiceUpdateKeepsClearsAndRecords(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, statusOf(t, err), "another vault's space is not found")
 }
 
-func TestServiceDeleteKeepsTheNotesAndRecords(t *testing.T) {
+func TestServiceDeleteKeepsStrayFilesAndRecords(t *testing.T) {
 	v := setup(t)
 	ctx := context.Background()
 	made, err := v.m.Create(ctx, alice, alice, spaces.CreateInput{Name: "Drafts"})
@@ -129,7 +129,7 @@ func TestServiceDeleteKeepsTheNotesAndRecords(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(v.paths.Raw(alice), "drafts"))
 	moved, err := filepath.Glob(filepath.Join(v.paths.Raw(alice), "_deleted_*_drafts", "a.md"))
 	require.NoError(t, err)
-	require.Len(t, moved, 1, "the folder is renamed, not removed")
+	require.Len(t, moved, 1, "a file with no row stays in the renamed folder")
 	require.Contains(t, v.activity(), []string{"space.deleted", "Drafts"})
 
 	_, err = v.m.Delete(ctx, alice, alice, made.Id.UUID)

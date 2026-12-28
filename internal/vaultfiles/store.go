@@ -99,6 +99,32 @@ func (s *Store) find(ctx context.Context, where string, args ...any) (*VaultFile
 	return f, err
 }
 
+// SpaceFiles returns the rows that go when the Space is deleted: those filed in
+// it, and unfiled ones in its folder. A row in the folder but filed in another
+// Space belongs to that Space.
+func (s *Store) SpaceFiles(ctx context.Context, tenant, space uuid.UUID, slug string) ([]VaultFile, error) {
+	return s.list(ctx, `tenant_id = $1 AND (space_id = $2 OR (space_id IS NULL AND starts_with(path, $3)))`, tenant, space, slug+"/")
+}
+
+// FilesUnder returns the rows in a top-level folder, whatever their Space.
+func (s *Store) FilesUnder(ctx context.Context, tenant uuid.UUID, folder string) ([]VaultFile, error) {
+	return s.list(ctx, `tenant_id = $1 AND starts_with(path, $2)`, tenant, folder+"/")
+}
+
+func (s *Store) list(ctx context.Context, where string, args ...any) ([]VaultFile, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+Columns+` FROM vault_files WHERE `+where+` ORDER BY path`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (VaultFile, error) {
+		f, err := Scan(row)
+		if err != nil {
+			return VaultFile{}, err
+		}
+		return *f, nil
+	})
+}
+
 // UpsertParams are upsertVaultFileRow's arguments.
 type UpsertParams struct {
 	TenantID uuid.UUID

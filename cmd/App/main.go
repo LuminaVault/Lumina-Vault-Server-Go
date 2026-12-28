@@ -130,6 +130,8 @@ func run(args []string) error {
 		return migrate(ctx, cfg, cmd)
 	case "bootstrap-admin":
 		return bootstrapAdmin(ctx, cfg, os.Stdout)
+	case "repair-deleted-spaces":
+		return repairDeletedSpaces(ctx, cfg, cmd, os.Stdout)
 	default:
 		return fmt.Errorf("%s: not implemented", cmd.Name)
 	}
@@ -239,10 +241,11 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 		ingestionMod := ingestion.New(pool, identify, limits, paths,
 			diskguard.New(cfg.VaultRootPath, cfg.StorageMinFreeBytes, cfg.StorageMinFreeRatio, diskguard.Options{}),
 			ingestion.QuotaFromConfig(cfg))
+		spacesModule := spaces.New(pool, paths, identify) // its trash is set once the vault module exists
 		deps.Modules = []httpserver.Module{
 			projects.New(pool),
 			kanban.New(pool, identify, limits, paths),
-			spaces.New(pool, paths, identify),
+			spacesModule,
 			profiles.New(pool),
 			sessions.New(pool),
 			// apple, devices and reminders flip together (D-shared-prefixes).
@@ -359,7 +362,7 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 		links, enrichment := linkCaptureService(pool, cfg, paths, embeddings, memories, disk, sink)
 		vaultMod := vault.New(pool, vault.Options{
 			Paths: paths, HermesDataRoot: cfg.HermesDataRoot, Identify: identify, Limits: limits,
-			Spaces: spaces.New(pool, paths, identify), Embeddings: embeddings,
+			Spaces: spacesModule, Embeddings: embeddings,
 			Guard:   disk,
 			Sink:    sink,
 			Latches: onboardlatch.New(pool), Analytics: analytics,
@@ -367,6 +370,7 @@ func serve(ctx context.Context, cfg config.Config, cmd Command) error {
 			Indexer: chunkindex.NewIndexer(chunkindex.NewChunkRepository(pool), embeddings,
 				chunkindex.NewLinkRepository(pool)),
 		})
+		spacesModule.UseTrash(vaultMod.Files())
 		deps.Modules = append(deps.Modules,
 			vaultMod,
 			todos.New(pool, paths, todos.Options{Disk: disk, Memories: memories, Embeddings: embeddings}),
