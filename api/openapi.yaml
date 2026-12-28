@@ -17254,18 +17254,24 @@ components:
 
     MemorySearchResponse:
       type: object
-      required: [results]
+      required: [hits, summary]
       properties:
-        results:
+        hits:
           type: array
-          items: { $ref: '#/components/schemas/MemorySearchResult' }
+          items: { $ref: '#/components/schemas/MemorySearchHitDTO' }
+        summary: { type: string }
 
-    MemorySearchResult:
+    MemorySearchHitDTO:
       type: object
-      required: [memory, score]
+      required: [id, content, distance]
+      description: |
+        A memory found by `/v1/memory/search`, closest first. It is not the whole
+        memory: read `GET /v1/memory/{id}` for tags, kind and review state.
       properties:
-        memory: { $ref: '#/components/schemas/MemoryDTO' }
-        score: { type: number }
+        id: { type: string, format: uuid }
+        content: { type: string }
+        distance: { type: number, format: float }
+        createdAt: { type: string, format: date-time }
 
     MemoryPatchRequest:
       type: object

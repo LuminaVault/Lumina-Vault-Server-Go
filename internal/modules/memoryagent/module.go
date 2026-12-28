@@ -24,9 +24,8 @@ import (
 	"github.com/labstack/echo/v5"
 )
 
-// The spec's QueryRequest has no session_id and its MemorySearchResponse has `results`,
-// and MemoRequest and MemoResponse differ too: LuminaVaultShared is what Swift serves,
-// so these DTOs are written by hand from it.
+// The spec's QueryRequest has no session_id, and MemoRequest and MemoResponse differ
+// too: LuminaVaultShared is what Swift serves, so these DTOs are written by hand from it.
 
 type queryRequest struct {
 	Query     string  `json:"query"`
