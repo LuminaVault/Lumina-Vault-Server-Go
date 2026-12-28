@@ -44,7 +44,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: go test -race ./...
+      # Per package. Go's default is 10m, and quickassistant takes up to 9m30s.
+      - run: go test -race -timeout 20m ./...
 
   # Findings are printed, not enforced; see the nilaway target.
   nilaway:
