@@ -711,7 +711,7 @@ func (m *Module) invite(c *echo.Context) error {
 	}); err != nil {
 		return err
 	}
-	if err := m.sender.Send(ctx, email, team.Name, actor.Username, token, inv.ExpiresAt); err != nil {
+	if err := m.sender.Send(ctx, teamID, email, team.Name, actor.Username, token, inv.ExpiresAt); err != nil {
 		_ = m.q.DeleteInvitation(context.WithoutCancel(ctx), inv.ID) // try? in Swift
 		return err
 	}
@@ -787,7 +787,7 @@ func (m *Module) resendInvitation(c *echo.Context) error {
 	if err := m.q.SetInvitationToken(ctx, db.SetInvitationTokenParams{ID: inv.ID, TokenHash: hashToken(token), ExpiresAt: inv.ExpiresAt}); err != nil {
 		return err
 	}
-	if err := m.sender.Send(ctx, inv.Email, team.Name, actor.Username, token, inv.ExpiresAt); err != nil {
+	if err := m.sender.Send(ctx, teamID, inv.Email, team.Name, actor.Username, token, inv.ExpiresAt); err != nil {
 		_ = m.q.SetInvitationToken(context.WithoutCancel(ctx), db.SetInvitationTokenParams{
 			ID: inv.ID, TokenHash: previousHash, ExpiresAt: previousExpiry,
 		})
