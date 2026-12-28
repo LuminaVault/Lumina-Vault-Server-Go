@@ -11,7 +11,7 @@ build: ## Build the server binary to bin/App
 	CGO_ENABLED=0 go build -trimpath -o bin/App ./cmd/App
 
 test: ## Run all tests (integration tests need Docker for testcontainers)
-	go test -race ./...
+	go test -race -timeout 20m ./...
 
 lint: ## golangci-lint (includes gofumpt/goimports checks)
 	golangci-lint run
