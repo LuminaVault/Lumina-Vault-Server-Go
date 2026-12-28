@@ -327,6 +327,9 @@ func TestAnItemQueuedBeforeV3GetsNoOldAnalysis(t *testing.T) {
 
 	require.Nil(t, we.item(second.Items[0].ID).reusedFrom)
 	require.Len(t, we.proc.sources, 2)
+	var version string
+	require.NoError(t, we.pool.QueryRow(context.Background(), `SELECT pipeline_version FROM ingestion_items WHERE id = $1`, second.Items[0].ID).Scan(&version))
+	require.Equal(t, "multimodal-v3", version, "labelled by what analyzed it, so it is not taken for an old result")
 }
 
 // Before v3 the model saw only a file's path, so what it wrote about the same bytes

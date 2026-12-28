@@ -196,14 +196,15 @@ type searchRow struct {
 // Space.
 func (r *Repository) SemanticSearch(ctx context.Context, tenant uuid.UUID, queryEmbedding []float32, limit int, opts SearchOptions) ([]SearchResult, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, tenant_id, content, created_at, origin_kind, origin_provider, origin_model,
-		       embedding <=> $1::vector AS distance, NULL::float8 AS lexical_score
-		FROM memories
-		WHERE tenant_id = $2
-		  AND ($3::uuid IS NULL OR space_id = $3)
-		  AND embedding IS NOT NULL
-		  AND review_state <> $4
-		  AND NOT ($6 AND origin_kind = 'skill' AND source_vault_file_id IS NOT NULL)
+		SELECT m.id, m.tenant_id, m.content, m.created_at, m.origin_kind, m.origin_provider, m.origin_model,
+		       m.embedding <=> $1::vector AS distance, NULL::float8 AS lexical_score
+		FROM memories m
+		WHERE m.tenant_id = $2
+		  AND ($3::uuid IS NULL OR m.space_id = $3)
+		  AND m.embedding IS NOT NULL
+		  AND m.review_state <> $4
+		  AND `+ConfirmedSQL+`
+		  AND NOT ($6 AND m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 		ORDER BY distance ASC
 		LIMIT $5`,
 		VectorArg(queryEmbedding), tenant, opts.SpaceID, ReviewRejected, max(limit, limit*3), opts.SkipGenerated)
@@ -233,6 +234,7 @@ func (r *Repository) LexicalSearch(ctx context.Context, tenant uuid.UUID, query 
 		WHERE m.tenant_id = $2
 		  AND ($3::uuid IS NULL OR m.space_id = $3)
 		  AND m.review_state <> $4
+		  AND `+ConfirmedSQL+`
 		  AND m.content_tsv @@ tsq.query
 		  AND NOT ($6 AND m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 		ORDER BY ts_rank_cd(m.content_tsv, tsq.query) DESC, m.created_at DESC

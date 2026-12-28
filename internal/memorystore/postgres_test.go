@@ -40,6 +40,8 @@ func TestAgainstPostgres(t *testing.T) {
 		"CommonTopicSurvivesARareWord":     testCommonTopicSurvivesARareWord,
 		"AnyWordSearchCountsOneHit":        testAnyWordHitCount,
 		"AnyWordSearchRanksAndFilters":     testAnyWordSearch,
+		"UncheckedImportsAreFlagged":       testFlagUncheckedImports,
+		"FlaggedImportsLeaveEverySearch":   testFlaggedImportsAreHidden,
 		"ListPaginatedDefaults":            testListDefaults,
 		"ListPaginatedFilters":             testListFilters,
 		"ListHealthFilters":                testListHealth,

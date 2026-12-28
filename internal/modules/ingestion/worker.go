@@ -43,8 +43,8 @@ const (
 
 	eventTerminal = "terminal"
 
-	// pipelineVersion is what InsertItem labels new items. Bump both when older results
-	// must not be reused. Before v3 the model saw only a file's path.
+	// pipelineVersion is what InsertItem labels new items, and what an item gets when it
+	// is analyzed. Bump both when older results must not be reused. Before v3 the model saw only a file's path.
 	pipelineVersion = "multimodal-v3"
 )
 
@@ -204,6 +204,7 @@ const (
 	colSummary          column = "summary"
 	colCredibility      column = "credibility"
 	colReusedFromItemID column = "reused_from_item_id"
+	colPipelineVersion  column = "pipeline_version"
 )
 
 func (c column) value(item *db.IngestionItem) any {
@@ -232,6 +233,8 @@ func (c column) value(item *db.IngestionItem) any {
 		return item.Credibility
 	case colReusedFromItemID:
 		return item.ReusedFromItemID
+	case colPipelineVersion:
+		return item.PipelineVersion
 	}
 	panic("ingestion: unknown column " + string(c))
 }
@@ -478,6 +481,7 @@ func (w *Worker) saveResult(ctx context.Context, item *db.IngestionItem, space *
 		return err
 	}
 	item.MemoryID = pgtype.UUID{Bytes: memory.ID, Valid: true}
+	item.PipelineVersion = pipelineVersion
 	w.index(ctx, item, memory.ID, space, content)
 	credibility, err := json.Marshal(result.Credibility)
 	if err != nil {
@@ -491,7 +495,7 @@ func (w *Worker) saveResult(ctx context.Context, item *db.IngestionItem, space *
 	item.LeaseExpiresAt = nil
 	item.SourceTokenHash = nil
 	item.SourceTokenExpiresAt = nil
-	if err := w.save(ctx, item, colMemory, colSummary, colCredibility, colState, colError, colNextAttempt,
+	if err := w.save(ctx, item, colMemory, colPipelineVersion, colSummary, colCredibility, colState, colError, colNextAttempt,
 		colLease, colTokenHash, colTokenExpires); err != nil {
 		return err
 	}
@@ -537,6 +541,7 @@ ORDER BY updated_at DESC LIMIT 1`,
 		return false, err
 	}
 	item.MemoryID = pgtype.UUID{Bytes: memory.ID, Valid: true}
+	item.PipelineVersion = pipelineVersion
 	// Chunks are keyed by memory, and this is a new memory.
 	w.index(ctx, item, memory.ID, space, original.Content)
 	item.Summary = summary
@@ -547,7 +552,7 @@ ORDER BY updated_at DESC LIMIT 1`,
 	item.SourceTokenHash = nil
 	item.SourceTokenExpiresAt = nil
 	item.ErrorMessage = nil
-	if err := w.save(ctx, item, colMemory, colSummary, colCredibility, colReusedFromItemID, colState, colLease,
+	if err := w.save(ctx, item, colMemory, colPipelineVersion, colSummary, colCredibility, colReusedFromItemID, colState, colLease,
 		colTokenHash, colTokenExpires, colError); err != nil {
 		return false, err
 	}

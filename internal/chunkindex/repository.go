@@ -171,6 +171,7 @@ const (
 		WHERE c.tenant_id = $2
 		  AND m.tenant_id = $2
 		  AND m.review_state <> 'rejected'
+		  AND ` + memorystore.ConfirmedSQL + `
 		ORDER BY f.rrf DESC, f.distance ASC NULLS LAST
 		LIMIT $5`
 
@@ -219,6 +220,7 @@ const anyWordSQL = `
 			  AND m.tenant_id = $2
 			  AND ($3::uuid IS NULL OR c.space_id = $3)
 			  AND m.review_state <> 'rejected'
+			  AND ` + memorystore.ConfirmedSQL + `
 		),
 		total AS (
 			SELECT count(*)::float8 AS rows FROM memory_chunks WHERE tenant_id = $2

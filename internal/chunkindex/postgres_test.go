@@ -8,6 +8,8 @@ import (
 	"lumina/internal/embedding"
 	"lumina/internal/memorystore"
 	"lumina/internal/migrations"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -42,6 +44,7 @@ func TestAgainstPostgres(t *testing.T) {
 		"SharedChunkIDIsSkippedNotAnError":  testSharedChunkID,
 		"EmptiedDocumentClearsItsChunks":    testEmptiedDocument,
 		"RejectedMemoriesLeaveTheChunkArm":  testRejectedExcluded,
+		"FlaggedImportsLeaveTheChunkArms":   testFlaggedImportExcluded,
 		"SpaceScopesTheChunkArm":            testSpaceScope,
 		"HybridSearchMergesArmsAndDedupes":  testHybridIntegration,
 		"NaturalQuestionCitesTheNote":       testNaturalQuestion,
@@ -490,6 +493,47 @@ func testRejectedExcluded(t *testing.T, pool *pgxpool.Pool) {
 	memory := seed(t, pool, tenant, "notes/r.md", searchDocument)
 	require.NoError(t, memorystore.New(pool, nil).UpdateReviewState(ctx, tenant, memory, memorystore.ReviewRejected))
 	assert.Empty(t, search(t, pool, tenant, "zarquonfallback"))
+}
+
+// A flagged import is not cited until it is confirmed; another pending memory is.
+func testFlaggedImportExcluded(t *testing.T, pool *pgxpool.Pool) {
+	ctx := context.Background()
+	tenant := newTenant(t, pool)
+	memories := memorystore.New(pool, nil)
+	chunks := NewChunkRepository(pool)
+	imported := seed(t, pool, tenant, "inbox/scan.pdf", searchDocument)
+	compiled := seed(t, pool, tenant, "notes/compiled.md", searchDocument)
+	batch := uuid.New()
+	_, err := pool.Exec(ctx, `INSERT INTO ingestion_batches (id, tenant_id, created_at, updated_at) VALUES ($1, $2, NOW(), NOW())`, batch, tenant)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO ingestion_items (id, tenant_id, batch_id, kind, state, memory_id, pipeline_version)
+		VALUES ($1, $2, $3, 'file', 'completed', $4, 'multimodal-v2')`, uuid.New(), tenant, batch, imported)
+	require.NoError(t, err)
+
+	const word = "zarquonfallback"
+	expect := func(when string, want ...uuid.UUID) {
+		t.Helper()
+		withVector, err := chunks.HybridSearch(ctx, tenant, word, embedText(t, word, tenant), 20, nil)
+		require.NoError(t, err)
+		withoutVector, err := chunks.HybridSearch(ctx, tenant, word, nil, 20, nil)
+		require.NoError(t, err)
+		anyWord, err := chunks.AnyWordSearch(ctx, tenant, "giraffe "+word, 20, nil)
+		require.NoError(t, err)
+		for name, hits := range map[string][]memorystore.SearchResult{"vector": withVector, "words": withoutVector, "any word": anyWord} {
+			found := map[uuid.UUID]bool{}
+			for _, hit := range hits {
+				found[hit.ID] = true
+			}
+			got := slices.Collect(maps.Keys(found))
+			assert.ElementsMatch(t, want, got, "%s, %s", name, when)
+		}
+	}
+	for _, id := range []uuid.UUID{imported, compiled} {
+		require.NoError(t, memories.UpdateReviewState(ctx, tenant, id, memorystore.ReviewPending))
+	}
+	expect("flagged", compiled)
+	require.NoError(t, memories.UpdateReviewState(ctx, tenant, imported, memorystore.ReviewApproved))
+	expect("confirmed", imported, compiled)
 }
 
 func testSpaceScope(t *testing.T, pool *pgxpool.Pool) {
