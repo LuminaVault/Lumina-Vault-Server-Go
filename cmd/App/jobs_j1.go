@@ -6,6 +6,7 @@ import (
 	"lumina/internal/config"
 	"lumina/internal/diskguard"
 	"lumina/internal/jobs"
+	"lumina/internal/memorystore"
 	"lumina/internal/modules/calendar"
 	"lumina/internal/secretbox"
 	"lumina/internal/vaultfiles"
@@ -37,6 +38,8 @@ func j1Jobs(pool *pgxpool.Pool, cfg config.Config, disk *diskguard.Guard) []jobs
 			Store:  vaultfiles.NewStore(pool, vaultpaths.Paths{Root: cfg.VaultRootPath}),
 			Logger: slog.Default().With("label", "lv.vault.propertiesbackfill"), Pause: time.Second,
 		}).Job(),
+		// Go-only: memories from imports that never read the file.
+		workers.UncheckedImportReview(memorystore.New(pool, nil), slog.Default().With("label", "lv.memory.importreview")),
 	}
 	if cfg.LVEnvironment != "test" {
 		out = append(out,

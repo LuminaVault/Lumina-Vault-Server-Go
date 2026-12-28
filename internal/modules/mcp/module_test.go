@@ -366,6 +366,29 @@ func TestMemoryContextReturnsSoulAndDecisionsOnly(t *testing.T) {
 	require.NotContains(t, texts, "Has a cat.")
 }
 
+// The Keep gate can file an import as a decision; a flagged one is not handed out.
+func TestMemoryContextLeavesOutFlaggedImports(t *testing.T) {
+	v := setup(t)
+	key := writeKey(v, alice, "k")
+	for _, content := range []string{"Chose Postgres.", "Imported guess."} {
+		_, rpcErr := v.call(key, "memory_save", map[string]any{"content": content, "kind": "decision"})
+		require.Nil(t, rpcErr)
+	}
+	ctx := context.Background()
+	_, err := v.pool.Exec(ctx, `UPDATE memories SET review_state = 'pending'`)
+	require.NoError(t, err)
+	_, err = v.pool.Exec(ctx, `WITH m AS (SELECT id, tenant_id FROM memories WHERE content = 'Imported guess.'),
+		b AS (INSERT INTO ingestion_batches (id, tenant_id, created_at, updated_at) SELECT gen_random_uuid(), tenant_id, NOW(), NOW() FROM m RETURNING id)
+		INSERT INTO ingestion_items (id, tenant_id, batch_id, kind, state, memory_id, pipeline_version)
+		SELECT gen_random_uuid(), m.tenant_id, b.id, 'file', 'completed', m.id, 'multimodal-v2' FROM m, b`)
+	require.NoError(t, err)
+
+	res, _ := v.call(key, "memory_context", map[string]any{})
+	texts := fmt.Sprint(res["memories"])
+	require.Contains(t, texts, "Chose Postgres.")
+	require.NotContains(t, texts, "Imported guess.")
+}
+
 func TestProtocolEnvelope(t *testing.T) {
 	v := setup(t)
 	tok := v.jwt(alice)

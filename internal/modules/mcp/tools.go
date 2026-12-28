@@ -368,14 +368,14 @@ func (s *Service) memoryContext(ctx context.Context, args map[string]any, tenant
 	if err != nil {
 		return nil, err
 	}
-	query := `SELECT id, kind, content, created_at FROM memories
-		WHERE tenant_id = $1 AND kind = ANY($2) AND review_state <> 'rejected'`
+	query := `SELECT m.id, m.kind, m.content, m.created_at FROM memories m
+		WHERE m.tenant_id = $1 AND m.kind = ANY($2) AND m.review_state <> 'rejected' AND ` + memorystore.ConfirmedSQL
 	params := []any{tenant, []string{"decision", "preference"}}
 	if spaceID != nil {
-		query += ` AND space_id = $3`
+		query += ` AND m.space_id = $3`
 		params = append(params, *spaceID)
 	}
-	query += fmt.Sprintf(` ORDER BY created_at DESC LIMIT %d`, maxContextMemories)
+	query += fmt.Sprintf(` ORDER BY m.created_at DESC LIMIT %d`, maxContextMemories)
 	rows, err := s.pool.Query(ctx, query, params...)
 	if err != nil {
 		return nil, err

@@ -116,6 +116,7 @@ func (r *Repository) AnyWordSearch(ctx context.Context, tenant uuid.UUID, query 
 			WHERE m.tenant_id = $2
 			  AND ($3::uuid IS NULL OR m.space_id = $3)
 			  AND m.review_state <> $4
+			  AND `+ConfirmedSQL+`
 			  AND NOT ($6 AND m.origin_kind = 'skill' AND m.source_vault_file_id IS NOT NULL)
 		),
 		total AS (
