@@ -100,7 +100,7 @@ func j2Jobs(pool *pgxpool.Pool, cfg config.Config, embeddings embedding.Service,
 	} else {
 		slog.Info("knowledge graph worker disabled (set KNOWLEDGE_GRAPH_WORKER_ENABLED=true to enable)")
 	}
-	// Go-only: notes that lost their place in line search get it back. It runs with
+	// Go-only: memories without chunks, such as notes that lost them, get them. It runs with
 	// embeddings off too, because chunks are also found by their words.
 	if cfg.LVEnvironment != "test" {
 		indexer := chunkindex.NewIndexer(chunkindex.NewChunkRepository(pool), embeddings, chunkindex.NewLinkRepository(pool))

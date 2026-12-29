@@ -15,10 +15,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ChunkBackfill puts notes that have no chunks back in line search, for every tenant.
-// Go-only. A note loses its chunks when its memory is rewritten and the indexing after
-// it fails or, before it was added to every write, never ran. Once all are indexed a
-// run finds nothing to do and makes no embedding call.
+// ChunkBackfill puts memories that have no chunks back in line search, for every tenant:
+// notes, and also memories with no file. Go-only. A note loses its chunks when its
+// memory is rewritten and the indexing after it fails or, before it was added to every
+// write, never ran. Once all are indexed a run finds nothing to do and makes no
+// embedding call.
 type ChunkBackfill struct {
 	Pool     *pgxpool.Pool
 	Backfill *chunkindex.Backfiller
