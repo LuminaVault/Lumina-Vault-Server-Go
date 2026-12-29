@@ -94,7 +94,8 @@ type backfillCandidate struct {
 
 // candidates is the next page of memories without chunks, by id. Memories compiled
 // from one file share that file's chunks: once one of them holds the chunks, the
-// rest are done.
+// rest are done. When the file has a memory of its own, that one gets them: a save
+// replaces only the chunks of the note's own memory, so on a fact they would go stale.
 func (b *Backfiller) candidates(ctx context.Context, tenant, after uuid.UUID, limit int) ([]backfillCandidate, error) {
 	rows, err := b.pool.Query(ctx, `
 		SELECT m.id, m.content, m.space_id, m.source_vault_file_id, v.path
@@ -113,8 +114,14 @@ func (b *Backfiller) candidates(ctx context.Context, tenant, after uuid.UUID, li
 		      WHERE f.tenant_id = m.tenant_id AND f.vault_file_id = m.source_vault_file_id
 		  )
 		  AND m.review_state <> 'rejected'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM memories note
+		      WHERE m.origin_kind = $4
+		        AND note.tenant_id = m.tenant_id AND note.source_vault_file_id = m.source_vault_file_id
+		        AND note.origin_kind <> $4 AND note.review_state <> 'rejected'
+		  )
 		ORDER BY m.id
-		LIMIT $3`, tenant, after, limit)
+		LIMIT $3`, tenant, after, limit, memorystore.SourceKnowledgeCompile)
 	if err != nil {
 		return nil, fmt.Errorf("chunkindex: backfill candidates: %w", err)
 	}

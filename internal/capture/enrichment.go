@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"lumina/internal/chunkindex"
 	"lumina/internal/embedding"
 	"lumina/internal/ids"
 	"lumina/internal/memorystore"
@@ -33,6 +34,8 @@ type EnrichmentOptions struct {
 	Hooks      *HookDispatcher
 	Embeddings embedding.Service
 	Memories   *memorystore.Repository
+	// Indexer puts the finished link file in line search. Nil skips it.
+	Indexer *chunkindex.Indexer
 	// Enrichers replaces YouTube, X and generic OG, in that order. Tests set it.
 	Enrichers []Enricher
 }
@@ -45,6 +48,7 @@ type EnrichmentService struct {
 	hooks      *HookDispatcher
 	embeddings embedding.Service
 	memories   *memorystore.Repository
+	indexer    *chunkindex.Indexer
 	enrichers  []Enricher
 }
 
@@ -62,7 +66,7 @@ func NewEnrichmentService(o EnrichmentOptions) *EnrichmentService {
 	}
 	return &EnrichmentService{
 		paths: o.Paths, store: o.Store, jina: o.Jina, hooks: o.Hooks,
-		embeddings: o.Embeddings, memories: o.Memories, enrichers: enrichers,
+		embeddings: o.Embeddings, memories: o.Memories, indexer: o.Indexer, enrichers: enrichers,
 	}
 }
 
@@ -176,7 +180,16 @@ func (s *EnrichmentService) enrichAndRewrite(ctx context.Context, fileID uuid.UU
 	if err := s.store.UpdateContent(ctx, row.ID, int64(len(data)), hex.EncodeToString(sum[:]), withEnrichmentStatus(row.Metadata, "done")); err != nil {
 		return err
 	}
-	s.indexMemory(ctx, metadata, fileID, row.SpaceID, tenant)
+	// The file is indexed rather than the memory's summary, so a citation's lines are
+	// the file's. The memory write dropped the chunks of an earlier run.
+	if memoryID := s.indexMemory(ctx, metadata, fileID, row.SpaceID, tenant); memoryID != nil && s.indexer != nil {
+		if content, ok := vaultfiles.DecodeUTF8(data); ok {
+			s.indexer.IndexBestEffort(ctx, chunkindex.IndexParams{
+				Tenant: tenant, MemoryID: *memoryID, VaultFileID: &fileID, SpaceID: row.SpaceID,
+				SourcePath: &row.Path, Content: content,
+			})
+		}
+	}
 	return nil
 }
 
@@ -238,10 +251,11 @@ func RenderMarkdown(m EnrichedMetadata, urlString string) string {
 
 // indexMemory embeds the enriched link into the recall index: it updates the
 // memory already bound to this file, else creates one. It never fails the
-// enrichment. A failed embed still saves the memory, with a NULL vector.
-func (s *EnrichmentService) indexMemory(ctx context.Context, m EnrichedMetadata, fileID uuid.UUID, spaceID *uuid.UUID, tenant uuid.UUID) {
+// enrichment. A failed embed still saves the memory, with a NULL vector. The result
+// is the memory, or nil when nothing was saved.
+func (s *EnrichmentService) indexMemory(ctx context.Context, m EnrichedMetadata, fileID uuid.UUID, spaceID *uuid.UUID, tenant uuid.UUID) *uuid.UUID {
 	if s.embeddings == nil || s.memories == nil {
-		return
+		return nil
 	}
 	var parts []string
 	for _, part := range []*string{m.Title, m.Description, m.Transcript, m.Body} {
@@ -254,7 +268,7 @@ func (s *EnrichmentService) indexMemory(ctx context.Context, m EnrichedMetadata,
 	}
 	text := strings.Join(parts, "\n\n")
 	if text == "" {
-		return
+		return nil
 	}
 	logFailure := func(err error) {
 		slog.WarnContext(ctx, "link memory indexing failed", "tenant", ids.Upper(tenant), "file", ids.Upper(fileID), "error", err)
@@ -262,25 +276,29 @@ func (s *EnrichmentService) indexMemory(ctx context.Context, m EnrichedMetadata,
 	vec, err := embedding.EmbedForWrite(ctx, s.embeddings, text, tenant, "capture.link")
 	if err != nil {
 		logFailure(err)
-		return
+		return nil
 	}
 	existing, err := s.memories.IDBySourceVaultFileID(ctx, tenant, fileID)
 	if err != nil {
 		logFailure(err)
-		return
+		return nil
 	}
 	if existing != nil {
 		if _, err := s.memories.UpdateContent(ctx, tenant, *existing, text, vec, nil); err != nil {
 			logFailure(err)
+			return nil
 		}
-		return
+		return existing
 	}
-	if _, err := s.memories.Create(ctx, memorystore.CreateParams{
+	created, err := s.memories.Create(ctx, memorystore.CreateParams{
 		Tenant: tenant, Content: text, Embedding: vec, Tags: []string{"link"},
 		SourceVaultFileID: &fileID, SpaceID: spaceID, ReviewState: memorystore.ReviewAuto,
-	}); err != nil {
+	})
+	if err != nil {
 		logFailure(err)
+		return nil
 	}
+	return &created.ID
 }
 
 // applyJinaIfShallow is the tier-2 step: it runs when the primary enricher found

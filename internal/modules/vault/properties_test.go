@@ -245,3 +245,48 @@ func TestPropertiesStayPerVault(t *testing.T) {
 	require.NotEmpty(t, v.propertyTypes(a))
 	require.Empty(t, v.propertyTypes(b))
 }
+
+// saveNote uploads a note the way the apps do. Only note=true gives it a memory.
+func (v env) saveNote(user uuid.UUID, name, body string) string {
+	v.t.Helper()
+	r := v.do(user, http.MethodPost, "/v1/vault/files?note=true&path="+url.QueryEscape(name), map[string]string{"Content-Type": "text/markdown"}, []byte(body))
+	require.Equal(v.t, http.StatusOK, r.code, string(r.body))
+	var out VaultUploadResponse
+	require.NoError(v.t, json.Unmarshal(r.body, &out))
+	return out.Path
+}
+
+// chunkText is the text line search holds for the file at path, joined.
+func (v env) chunkText(user uuid.UUID, path string) string {
+	v.t.Helper()
+	var text string
+	require.NoError(v.t, v.pool.QueryRow(v.t.Context(), `
+		SELECT COALESCE(string_agg(c.text, E'\n' ORDER BY c.ordinal), '')
+		FROM memory_chunks c JOIN vault_files f ON f.id = c.vault_file_id AND f.tenant_id = c.tenant_id
+		WHERE f.tenant_id = $1 AND f.path = $2 AND c.source_path = $2`, user, path).Scan(&text))
+	return text
+}
+
+// P0.2: a property edit rewrites the note's memory, which drops its chunks, so it
+// has to index the note again. A note that links to it finds it too.
+func TestPatchKeepsTheNoteInLineSearch(t *testing.T) {
+	propsOn(t)
+	v, _ := indexedFiles(t, setup(t))
+	u := v.user("free")
+	path := v.saveNote(u, "plan.md", "---\nstatus: Doing\n---\n\n# Plan\n\nBuy the zarquonlamp.\n")
+	require.Contains(t, v.chunkText(u, path), "zarquonlamp")
+
+	r := v.patchProps(u, path, map[string]any{"set": map[string]any{"status": "Finished"}}, "")
+	require.Equal(t, http.StatusOK, r.code, string(r.body))
+	require.Contains(t, v.chunkText(u, path), "zarquonlamp")
+
+	// The lines are the edited file's: one more property moves the body down one.
+	line := func() (n int) {
+		require.NoError(t, v.pool.QueryRow(t.Context(), `SELECT max(end_line) FROM memory_chunks WHERE tenant_id = $1`, u).Scan(&n))
+		return n
+	}
+	before := line()
+	r = v.patchProps(u, path, map[string]any{"set": map[string]any{"owner": "Ada"}}, "")
+	require.Equal(t, http.StatusOK, r.code, string(r.body))
+	require.Equal(t, before+1, line())
+}

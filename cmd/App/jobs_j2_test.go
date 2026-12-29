@@ -27,7 +27,7 @@ func TestJ2JobsFollowSwiftStartConditions(t *testing.T) {
 		EmbeddingReembedEnabled: "false", EmbeddingHealEnabled: "true",
 		KnowledgeGraphWorkerEnabled: "TRUE", SynthesisWorkerEnabled: "true",
 	}
-	want := []string{"EmbeddingReembedService", "KnowledgeExtractionWorker", "LearnedDigestScheduler", "MeetingBriefScheduler", "SynthesisWorker"}
+	want := []string{"ChunkBackfill", "EmbeddingReembedService", "KnowledgeExtractionWorker", "LearnedDigestScheduler", "MeetingBriefScheduler", "SynthesisWorker"}
 	require.Equal(t, want, j2Names(all, embedding.KindOpenRouter))
 
 	all.LVGoJobs = want
@@ -38,7 +38,7 @@ func TestJ2JobsFollowSwiftStartConditions(t *testing.T) {
 	off.LearnedDigestEnabled, off.MeetingBriefEnabled, off.EmbeddingHealEnabled = "false", "0", "no"
 	off.KnowledgeGraphWorkerEnabled = "1" // Swift compares the string with "true", so "1" is off
 	off.SynthesisWorkerEnabled = ""       // off by default
-	require.Empty(t, j2Names(off, embedding.KindOpenRouter))
+	require.Equal(t, []string{"ChunkBackfill"}, j2Names(off, embedding.KindOpenRouter), "Go-only, no flag")
 	garbage := all
 	garbage.LearnedDigestEnabled = "maybe" // reader.bool falls back to the default
 	require.Contains(t, j2Names(garbage, embedding.KindOpenRouter), "LearnedDigestScheduler")

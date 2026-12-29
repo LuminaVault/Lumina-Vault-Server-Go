@@ -144,3 +144,23 @@ func TestTrashRoutes(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, v.restore(u, uuid.NewString()).code)
 	})
 }
+
+// P0.2: a note back from the trash is in line search again, and a link that was
+// waiting for it finds it.
+func TestTrashRestoreIsInLineSearch(t *testing.T) {
+	v, _ := indexedFiles(t, setup(t))
+	u := v.user("trial")
+	path := v.saveNote(u, "lamp.md", "Buy the zarquonlamp.\n")
+	v.deleteFile(u, path)
+	require.Empty(t, v.chunkText(u, path))
+	v.saveNote(u, "list.md", "See [[lamp]].\n")
+	linked := func() int {
+		return v.count(`SELECT count(*) FROM vault_links l JOIN vault_files f ON f.id = l.target_vault_file_id WHERE l.tenant_id = $1 AND f.path = $2`, u, path)
+	}
+	require.Zero(t, linked())
+
+	r := v.restore(u, v.trash(u)[0].Id.String())
+	require.Equal(t, http.StatusOK, r.code, string(r.body))
+	require.Contains(t, v.chunkText(u, path), "zarquonlamp")
+	require.Equal(t, 1, linked())
+}
