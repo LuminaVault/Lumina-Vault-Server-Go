@@ -462,6 +462,14 @@ func TestBuildPromptReplaysHistoryWithSystemContextPrepended(t *testing.T) {
 	assert.Equal(t, history, got[1:])
 }
 
+// A note's memory has no recorded source. "legacy" made the model call it out of date.
+func TestBuildPromptDoesNotCallANoteLegacy(t *testing.T) {
+	hits := []memorystore.SearchResult{{ID: uuid.New(), Content: "likes tea", Source: memorystore.SourceLegacy}}
+	got := BuildPrompt(nil, hits, nil, nil, false)
+	assert.Contains(t, got[0].Content, "[1] [saved memory] likes tea")
+	assert.NotContains(t, got[0].Content, "legacy")
+}
+
 func TestBuildPromptWithNoHitsSurfacesFallbackContext(t *testing.T) {
 	got := BuildPrompt(nil, nil, nil, nil, false)
 	assert.Contains(t, got[0].Content, "(no relevant memories were found)")

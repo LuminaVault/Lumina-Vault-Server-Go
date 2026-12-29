@@ -67,8 +67,8 @@ func TestBuildPromptEmbedsHitsAsNumberedContextBlock(t *testing.T) {
 	assert.Equal(t, "system", messages[0].Role)
 	assert.Equal(t, "user", messages[1].Role)
 	assert.Equal(t, "what runs did I do?", messages[1].Content)
-	assert.Contains(t, messages[0].Content, "[1] [legacy] ran 5k Monday")
-	assert.Contains(t, messages[0].Content, "[2] [legacy] skipped run Tuesday")
+	assert.Contains(t, messages[0].Content, "[1] [saved memory] ran 5k Monday")
+	assert.Contains(t, messages[0].Content, "[2] [saved memory] skipped run Tuesday")
 }
 
 func TestBuildPromptWithNoHitsSurfacesFallbackContext(t *testing.T) {
@@ -86,5 +86,5 @@ func TestBuildPromptCutsALongHitToThePartAskedAbout(t *testing.T) {
 	system := BuildQueryPrompt(zebralampQuery, hits, false)[0].Content
 	assertCarriesTheExcerpt(t, system)
 	assert.Equal(t, 2, strings.Count(system, "zebralamp in the cupboard"))
-	assert.Contains(t, system, "[2] [legacy] [imports/report.md (L3)] …")
+	assert.Contains(t, system, "[2] [saved memory] [imports/report.md (L3)] …")
 }
