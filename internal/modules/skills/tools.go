@@ -158,6 +158,10 @@ func swiftFloat(f float32) string {
 	return s
 }
 
+// maxVaultReadCharacters is the most of one file vault_read gives the model, as the
+// MCP read tool's maximum.
+const maxVaultReadCharacters = 100_000
+
 // dispatch is SkillRunner.dispatch: one tool call, answered as JSON for the model.
 func (r *Runner) dispatch(ctx context.Context, tenant uuid.UUID, allowed map[string]bool, call toolCall) string {
 	name := call.Function.Name
@@ -201,7 +205,7 @@ func (r *Runner) dispatch(ctx context.Context, tenant uuid.UUID, allowed map[str
 		}
 		results := make([]map[string]string, len(hits))
 		for i, h := range hits {
-			results[i] = map[string]string{"id": strings.ToUpper(h.ID.String()), "content": h.Content, "distance": swiftFloat(h.Distance)}
+			results[i] = map[string]string{"id": strings.ToUpper(h.ID.String()), "content": h.Excerpt(a.Query), "distance": swiftFloat(h.Distance)}
 		}
 		return encodeToolJSON(map[string]any{"status": "ok", "results": results})
 	case toolVaultRead:
@@ -224,7 +228,11 @@ func (r *Runner) dispatch(ctx context.Context, tenant uuid.UUID, allowed map[str
 		if err != nil {
 			return toolErrorJSON("vault_read failed: " + err.Error())
 		}
-		return encodeToolJSON(map[string]string{"status": "ok", "path": path, "content": content})
+		result := map[string]string{"status": "ok", "path": path, "content": content}
+		if start := swiftstr.Prefix(content, maxVaultReadCharacters); len(start) < len(content) {
+			result["content"], result["truncated"] = start, "true"
+		}
+		return encodeToolJSON(result)
 	}
 	if r.device == nil {
 		switch name {

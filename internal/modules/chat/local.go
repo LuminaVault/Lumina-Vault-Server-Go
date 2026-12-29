@@ -245,7 +245,7 @@ func (m *Module) invokeLocalTool(c *echo.Context) error {
 	texts := make([]string, len(hits))
 	for i, h := range hits {
 		sources[i] = hitDTO(h)
-		texts[i] = h.Content
+		texts[i] = h.Excerpt(query)
 	}
 	content := "No relevant memories found."
 	if len(hits) > 0 {

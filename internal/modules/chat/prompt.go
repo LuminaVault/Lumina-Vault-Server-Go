@@ -6,6 +6,7 @@ import (
 	"lumina/internal/memorystore"
 	"lumina/internal/soul"
 	"lumina/internal/swiftstr"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -270,8 +271,16 @@ func (m *Module) retrieve(ctx context.Context, tenant uuid.UUID, query string, v
 // MARK: - prompt
 
 // BuildPrompt is ConversationController.buildPrompt: a system message grounding the
-// reply in hits, then the whole transcript.
+// reply in hits, then the whole transcript. A long hit is cut to the part about the
+// last thing the user said.
 func BuildPrompt(history []llm.ChatMessage, hits []memorystore.SearchResult, schedule, soulText *string, identityGuard bool) []llm.ChatMessage {
+	question := ""
+	for _, message := range slices.Backward(history) {
+		if message.Role == "user" {
+			question = message.Content
+			break
+		}
+	}
 	context := "(no relevant memories were found)"
 	if len(hits) > 0 {
 		lines := make([]string, len(hits))
@@ -284,7 +293,7 @@ func BuildPrompt(history []llm.ChatMessage, hits []memorystore.SearchResult, sch
 					provenance = "prior model output from " + *hit.Provider + "/" + *hit.Model
 				}
 			}
-			lines[i] = "[" + strconv.Itoa(i+1) + "] [" + provenance + "] " + hit.Content
+			lines[i] = "[" + strconv.Itoa(i+1) + "] [" + provenance + "] " + hit.Excerpt(question)
 		}
 		context = strings.Join(lines, "\n\n")
 	}

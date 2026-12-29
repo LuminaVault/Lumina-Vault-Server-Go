@@ -203,3 +203,40 @@ func TestUpsertPayloadShape(t *testing.T) {
 	assert.Equal(t, "auto", body["tool_choice"])
 	assert.Len(t, body["tools"], 3)
 }
+
+// longMemory is an imported document: far over what a model may be given, with the one
+// line that answers zebralampQuery near its end.
+var longMemory = strings.Repeat("The quarterly report lists what the team did. ", 20_000) + "Marcus keeps the zebralamp in the cupboard."
+
+const zebralampQuery = "where is the zebralamp"
+
+func createLongMemory(t *testing.T, pool *pgxpool.Pool, tenant uuid.UUID) *memorystore.Repository {
+	t.Helper()
+	repo := memorystore.New(pool, nil)
+	vec, err := embedding.Deterministic{}.Embed(context.Background(), zebralampQuery, tenant)
+	require.NoError(t, err)
+	_, err = repo.CreateEmbedded(context.Background(), tenant, longMemory, vec)
+	require.NoError(t, err)
+	return repo
+}
+
+func assertCarriesTheExcerpt(t *testing.T, prompt string) {
+	t.Helper()
+	assert.Contains(t, prompt, "Marcus keeps the zebralamp in the cupboard.")
+	assert.Less(t, len(prompt), 4*memorystore.MaxExcerptCharacters)
+}
+
+func TestSearchGivesTheModelAnExcerptAndTheCallerTheWholeMemory(t *testing.T) {
+	pool := migratedPool(t)
+	tenant := createTenant(t, pool)
+	createLongMemory(t, pool, tenant)
+	transport := &scriptedTransport{steps: []step{
+		toolStep("session_search", `{"query":"`+zebralampQuery+`"}`), plainStep("In the cupboard."),
+	}}
+	answer, err := hermesService(pool, transport, 0).Search(context.Background(), tenant, "alice", "", zebralampQuery, 5)
+	require.NoError(t, err)
+	require.Len(t, transport.calls, 2)
+	assertCarriesTheExcerpt(t, string(transport.calls[1].payload))
+	require.Len(t, answer.Hits, 1)
+	assert.Equal(t, longMemory, answer.Hits[0].Content)
+}

@@ -434,7 +434,7 @@ func (s *Service) sessionSearch(ctx context.Context, tenant uuid.UUID, raw []byt
 	}
 	rows := make([]map[string]string, len(hits))
 	for i, hit := range hits {
-		row := map[string]string{"id": ids.Upper(hit.ID), "content": hit.Content, "distance": strconv.FormatFloat(float64(hit.Distance), 'g', -1, 32)}
+		row := map[string]string{"id": ids.Upper(hit.ID), "content": hit.Excerpt(args.Query), "distance": strconv.FormatFloat(float64(hit.Distance), 'g', -1, 32)}
 		if c := hit.Citation; c != nil {
 			row["source"] = c.DisplayTrail()
 			row["chunk_id"] = c.ChunkID

@@ -75,3 +75,16 @@ func TestBuildPromptWithNoHitsSurfacesFallbackContext(t *testing.T) {
 	messages := BuildQueryPrompt("what?", nil, false)
 	assert.Contains(t, messages[0].Content, "no relevant memories")
 }
+
+// A passage is one line at least, however long that line is, so it can need cutting too.
+func TestBuildPromptCutsALongHitToThePartAskedAbout(t *testing.T) {
+	path := "imports/report.md"
+	hits := []memorystore.SearchResult{
+		{ID: uuid.New(), Content: longMemory, Source: memorystore.SourceLegacy},
+		{ID: uuid.New(), Content: longMemory, Source: memorystore.SourceLegacy, Citation: &memorystore.Citation{Path: &path, StartLine: 3, EndLine: 3}},
+	}
+	system := BuildQueryPrompt(zebralampQuery, hits, false)[0].Content
+	assertCarriesTheExcerpt(t, system)
+	assert.Equal(t, 2, strings.Count(system, "zebralamp in the cupboard"))
+	assert.Contains(t, system, "[2] [legacy] [imports/report.md (L3)] …")
+}

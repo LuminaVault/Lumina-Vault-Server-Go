@@ -112,7 +112,7 @@ func (e *Engine) executeNode(ctx context.Context, node WorkflowNodeDTO, run clai
 		}
 		parts := make([]string, len(hits))
 		for i, h := range hits {
-			parts[i] = h.Content
+			parts[i] = h.Excerpt(query)
 		}
 		return StringMap{"text": strings.Join(parts, "\n\n")}, nil
 	case MemoryWrite:

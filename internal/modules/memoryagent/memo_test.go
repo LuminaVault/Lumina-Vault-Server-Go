@@ -112,6 +112,19 @@ func TestMemoDryRunDoesNotPersist(t *testing.T) {
 	assert.Empty(t, vaultFileRows(t, pool, tenant))
 }
 
+func TestMemoSearchGivesTheModelAnExcerpt(t *testing.T) {
+	pool := migratedPool(t)
+	tenant := createTenant(t, pool)
+	createLongMemory(t, pool, tenant)
+	transport := &scriptedTransport{steps: []step{
+		toolStep("session_search", `{"query":"`+zebralampQuery+`"}`), plainStep("# Lamps"),
+	}}
+	_, err := memoService(pool, t.TempDir(), transport).Generate(context.Background(), tenant, "alice", "", "lamps", nil, false)
+	require.NoError(t, err)
+	require.Len(t, transport.calls, 2)
+	assertCarriesTheExcerpt(t, string(transport.calls[1].payload))
+}
+
 func TestMemoLoopMaxIterationsFails(t *testing.T) {
 	pool := migratedPool(t)
 	tenant := createTenant(t, pool)

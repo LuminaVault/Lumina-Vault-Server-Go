@@ -465,6 +465,19 @@ func TestBuildPromptWithNoHitsSurfacesFallbackContext(t *testing.T) {
 	assert.Contains(t, got[0].Content, "(no relevant memories were found)")
 }
 
+func TestBuildPromptCutsALongHitToTheLastQuestion(t *testing.T) {
+	long := strings.Repeat("The quarterly report lists what the team did. ", 20_000) + "Marcus keeps the zebralamp in the cupboard."
+	history := []llm.ChatMessage{
+		{Role: "user", Content: "what is in the report?"},
+		{Role: "assistant", Content: "What the team did."},
+		{Role: "user", Content: "where is the zebralamp?"},
+	}
+	got := BuildPrompt(history, []memorystore.SearchResult{{ID: uuid.New(), Content: long, Source: "manual"}}, nil, nil, false)
+	assert.Contains(t, got[0].Content, "zebralamp in the cupboard.")
+	assert.Less(t, len(got[0].Content), 2*memorystore.MaxExcerptCharacters)
+	assert.Equal(t, history, got[1:])
+}
+
 func TestMessagesKeepRoleContentAndSourceIDs(t *testing.T) {
 	v := newEnv(t, nil)
 	user := v.tenant()
@@ -648,6 +661,30 @@ func TestLocalExecutionPrepareToolCommit(t *testing.T) {
 	require.NoError(t, json.Unmarshal(again.Body.Bytes(), &b))
 	assert.Equal(t, a.Message.ID, b.Message.ID)
 	assert.Equal(t, http.StatusConflict, v.do(user, http.MethodDelete, base+"/local-executions/"+prep.ExecutionID.String(), "").Code)
+}
+
+func TestLocalSearchToolAnswersWithAnExcerpt(t *testing.T) {
+	v := newEnvWith(t, nil, true)
+	user := v.tenant()
+	query := "where is the zebralamp"
+	vec, err := embedding.Deterministic{}.Embed(context.Background(), query, user)
+	require.NoError(t, err)
+	long := strings.Repeat("The quarterly report lists what the team did. ", 20_000) + "Marcus keeps the zebralamp in the cupboard."
+	_, err = memorystore.New(v.pool, nil).CreateEmbedded(context.Background(), user, long, vec)
+	require.NoError(t, err)
+	base := "/v1/conversations/" + v.create(user, `{"title":"x"}`).ID.String()
+	rec := v.do(user, http.MethodPost, base+"/messages/prepare", `{"content":"plan?"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var prep prepareResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &prep))
+	rec = v.do(user, http.MethodPost, base+"/local-executions/"+prep.ExecutionID.String()+"/tools", `{"name":"memory_search","query":"`+query+`"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var answer toolResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &answer))
+	assert.Contains(t, answer.Content, "zebralamp in the cupboard.")
+	assert.Less(t, len(answer.Content), 2*memorystore.MaxExcerptCharacters)
+	require.Len(t, answer.Sources, 1)
+	assert.Equal(t, long, answer.Sources[0].Content, "the app still gets the whole memory")
 }
 
 // MARK: - spec

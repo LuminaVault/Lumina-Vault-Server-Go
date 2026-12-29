@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"lumina/internal/embedding"
 	"lumina/internal/ids"
 	"lumina/internal/llm"
+	"lumina/internal/memorystore"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -491,4 +494,26 @@ func TestEngineRedactAndInterpolate(t *testing.T) {
 	require.Equal(t, StringMap{"apiKey": "[REDACTED]", "Authorization": "[REDACTED]", "name": "x"},
 		redact(StringMap{"apiKey": "k", "Authorization": "a", "name": "x"}))
 	require.Equal(t, "a-b-{{c}}", interpolate("{{x}}-{{y}}-{{c}}", StringMap{"x": "a", "y": "b"}))
+}
+
+func TestEngineMemorySearchPassesOnExcerpts(t *testing.T) {
+	v := engineEnv(t)
+	ctx := context.Background()
+	_, err := v.pool.Exec(ctx, `INSERT INTO vaults (id, personal_owner_user_id, name, created_at, updated_at)
+		VALUES ($1, $1, 'Vault', now(), now())`, wfAnn)
+	require.NoError(t, err)
+	memories := memorystore.New(v.pool, nil)
+	vec, err := embedding.Deterministic{}.Embed(ctx, "zebralamp", wfAnn)
+	require.NoError(t, err)
+	long := strings.Repeat("The quarterly report lists what the team did. ", 20_000) + "Marcus keeps the zebralamp in the cupboard."
+	_, err = memories.CreateEmbedded(ctx, wfAnn, long, vec)
+	require.NoError(t, err)
+	e := v.m.NewEngine(EngineDeps{Memories: memories, Embeddings: embedding.Deterministic{}})
+	trigger := testNode(Trigger, nil)
+	search := testNode(MemorySearch, StringMap{"query": "zebralamp", "limit": "1"})
+	run := runGraph(t, v, e, testDefinition(Manual, []WorkflowNodeDTO{trigger, search}, chain(trigger, search)), nil)
+	status, out := nodeOutput(t, v, run, search.Id.UUID)
+	require.Equal(t, "succeeded", status)
+	require.Contains(t, out["text"], "zebralamp in the cupboard.")
+	require.Less(t, len(out["text"]), 2*memorystore.MaxExcerptCharacters)
 }
