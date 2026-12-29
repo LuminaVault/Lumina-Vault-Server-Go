@@ -108,10 +108,14 @@ func (m *Module) telemetry(ctx context.Context, vault uuid.UUID, source string, 
 	m.opts.Telemetry.Record(ctx, memoryagent.TelemetrySample{Tenant: vault, SourcePath: source, Distances: d, Limit: limit})
 }
 
-// hitDTO is the chat's QueryHitDTO: id, content, distance, createdAt, no snippet or
-// citation (ConversationController at fdbed9b0).
+// hitDTO is the chat's QueryHitDTO: id, content, distance, createdAt and, for a hit on
+// lines of a note, the citation the source chip shows. Swift left the citation out. The
+// snippet stays out: its "[" and "]" marks would show in the web chip's tooltip.
 func hitDTO(h memorystore.SearchResult) HitDTO {
-	dto := HitDTO{ID: wire.UUID{UUID: h.ID}, Content: h.Content, Distance: wire.Float32(h.Distance)}
+	dto := HitDTO{
+		ID: wire.UUID{UUID: h.ID}, Content: h.Content, Distance: wire.Float32(h.Distance),
+		Citation: memoryagent.NewCitationDTO(h.Citation),
+	}
 	if h.CreatedAt != nil {
 		dto.CreatedAt = &wire.Time{Time: *h.CreatedAt}
 	}

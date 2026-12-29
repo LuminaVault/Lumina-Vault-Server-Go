@@ -2597,3 +2597,7 @@ Owner decision 2026-12-21: a user can leave Lumina with all their data. `GET /v1
 ### Reading chats no longer costs a message
 
 Swift counts every chat request on `conversationByUser`: the inbox, the list, opening a conversation, creating one and sending. It is 30 a minute, scaled by plan, so 10 on the lowest. The web app reads the inbox on every page, and on 2026-12-23 a message in production was refused as request 11 after ten of those. The reads (`GET /v1/chat/inbox`, `/v1/conversations`, `/v1/conversations/:id` and its `/traces`) now count on `conversationReadByUser`, 120 a minute for every plan, as `vaultReadByUser` does for files. What can start a model call or write keeps its limit. Tests: `TestReadingChatsLeavesTheSendBudgetAlone`, `TestReadingChatsHasALimitOfItsOwn` (`internal/modules/chat`). No parity scenario reaches either limit.
+
+### Chat sources cite the lines they came from
+
+Swift's chat sends a source as id, content, distance and date, and drops where in the note it was found, while `/v1/query` sends it. The chat stream, the local prepare answer and the local search tool now send the same `citation` (path, headings, lines) for a hit on lines of a note, so the source chip can show and open them. A hit on a whole memory still has none. The `snippet` stays out, because its match marks would show in the web chip's tooltip. Tests: `TestStreamSourcesCiteTheLinesOfANote`, `TestStreamSourceWithoutLinesHasNoCitation`, `TestLocalSourcesCiteTheLinesOfANote` (`internal/modules/chat`). No parity scenario has a chat source with lines.
