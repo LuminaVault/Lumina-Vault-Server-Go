@@ -539,8 +539,9 @@ func linkCaptureService(pool *pgxpool.Pool, cfg config.Config, paths vaultpaths.
 	store := vaultfiles.NewStore(pool, paths)
 	enrichment := linkcapture.NewEnrichmentService(linkcapture.EnrichmentOptions{
 		Paths: paths, Store: store, Embeddings: embeddings, Memories: memories,
-		Client: userFetchGuard(cfg).Client(0),
-		Jina:   &linkcapture.JinaEnricher{APIKey: cfg.JinaAPIKey},
+		Indexer: chunkindex.NewIndexer(chunkindex.NewChunkRepository(pool), embeddings, chunkindex.NewLinkRepository(pool)),
+		Client:  userFetchGuard(cfg).Client(0),
+		Jina:    &linkcapture.JinaEnricher{APIKey: cfg.JinaAPIKey},
 		Hooks: &linkcapture.HookDispatcher{
 			Registry:  linkcapture.NewHookRegistry(linkcapture.ReadingTimeHook{}),
 			Installed: linkcapture.InstalledSlugsFrom(pool),

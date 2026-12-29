@@ -196,3 +196,17 @@ func TestTemplates(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, v.fromTemplate(u, `{"template":"../inbox/a.md","title":"x"}`).code)
 	})
 }
+
+// P0.2: new daily and template notes are in line search from the start.
+func TestNewNotesAreInLineSearch(t *testing.T) {
+	v, _ := indexedFiles(t, setup(t))
+	u := v.user("trial")
+	d := v.daily(u, "?date=2026-11-16")
+	require.Equal(t, http.StatusCreated, d.code, string(d.body))
+	require.Contains(t, v.chunkText(u, decodeNote(t, d).Path), "2026-11-16")
+
+	v.seed(u)
+	r := v.fromTemplate(u, `{"template":"project.md","title":"Zarquonlamp"}`)
+	require.Equal(t, http.StatusCreated, r.code, string(r.body))
+	require.Contains(t, v.chunkText(u, decodeNote(t, r).Path), "Zarquonlamp")
+}

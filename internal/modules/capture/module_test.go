@@ -8,6 +8,7 @@ import (
 	"lumina/internal/achievementsink"
 	"lumina/internal/auth"
 	linkcapture "lumina/internal/capture"
+	"lumina/internal/chunkindex"
 	"lumina/internal/config"
 	"lumina/internal/dbtest"
 	"lumina/internal/diskguard"
@@ -37,6 +38,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/getkin/kin-openapi/routers/gorillamux"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v5"
 	"github.com/stretchr/testify/require"
@@ -116,6 +118,7 @@ func setup(t *testing.T, o options) *env {
 			Paths: paths, Store: store, Jina: o.jina,
 			Enrichers:  []linkcapture.Enricher{o.enricher},
 			Embeddings: embedding.New(pool, embedding.Config{}, nil), Memories: memorystore.New(pool, nil),
+			Indexer: chunkindex.NewIndexer(chunkindex.NewChunkRepository(pool), embedding.New(pool, embedding.Config{}, nil), chunkindex.NewLinkRepository(pool)),
 			Hooks: &linkcapture.HookDispatcher{
 				Registry:  linkcapture.NewHookRegistry(linkcapture.ReadingTimeHook{}),
 				Installed: linkcapture.InstalledSlugsFrom(pool),
@@ -526,4 +529,32 @@ func TestResponseConformsToSpec(t *testing.T) {
 	}
 	out.SetBodyBytes(r.body)
 	require.NoError(t, openapi3filter.ValidateResponse(ctx, out), string(r.body))
+}
+
+// P0.2: a finished link is in line search under its file, with the file's own line
+// numbers rather than the summary's.
+func TestEnrichedLinkIsInLineSearch(t *testing.T) {
+	v := setup(t, options{enricher: article()})
+	a := v.capture(amy, `{"url":"https://example.com/","notes":"zarquonnote"}`)
+	v.runEnrichment()
+	lines := strings.Split(v.file(amy, a.Path), "\n")
+
+	rows, err := v.pool.Query(t.Context(), `SELECT start_line, end_line, text FROM memory_chunks
+		WHERE vault_file_id = $1 AND source_path = $2 ORDER BY ordinal`, uuid.MustParse(a.ID), a.Path)
+	require.NoError(t, err)
+	type chunk struct {
+		Start, End int
+		Text       string
+	}
+	chunks, err := pgx.CollectRows(rows, pgx.RowToStructByPos[chunk])
+	require.NoError(t, err)
+	var all strings.Builder
+	for _, c := range chunks {
+		all.WriteString(c.Text)
+		if strings.Contains(c.Text, "An article.") {
+			require.Contains(t, strings.Join(lines[c.Start-1:c.End], "\n"), "An article.")
+		}
+	}
+	require.Contains(t, all.String(), "An article.")
+	require.Contains(t, all.String(), "zarquonnote", "the user's own note is only in the file")
 }

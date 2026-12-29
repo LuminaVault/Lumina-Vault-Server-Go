@@ -170,3 +170,19 @@ func pathsOf(l fileListResponse) []string {
 	}
 	return out
 }
+
+// P0.2: a restored version is what line search finds, not the text it replaced.
+func TestRestoreVersionIsInLineSearch(t *testing.T) {
+	v, _ := indexedFiles(t, setup(t))
+	u := v.user("free")
+	path := v.saveNote(u, "n.md", "Keep the zarquonlamp.\n")
+	v1 := v.commit(u, "upload")
+	v.saveNote(u, "n.md", "Now a zarquonchair.\n")
+	v.commit(u, "upload")
+	require.Contains(t, v.chunkText(u, path), "zarquonchair")
+
+	r := v.do(u, http.MethodPost, "/v1/vault/versions/"+v1+"/restore?path="+url.QueryEscape(path), nil, nil)
+	require.Equal(t, http.StatusOK, r.code, string(r.body))
+	require.Contains(t, v.chunkText(u, path), "zarquonlamp")
+	require.NotContains(t, v.chunkText(u, path), "zarquonchair")
+}

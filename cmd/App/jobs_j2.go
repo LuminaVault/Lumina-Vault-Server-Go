@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"lumina/internal/apns"
+	"lumina/internal/chunkindex"
 	"lumina/internal/config"
 	"lumina/internal/embedding"
 	"lumina/internal/jobs"
@@ -15,6 +16,8 @@ import (
 	"lumina/internal/modules/knowledge"
 	"lumina/internal/modules/me"
 	"lumina/internal/modules/news"
+	"lumina/internal/vaultpaths"
+	"lumina/internal/workers"
 	"strconv"
 	"strings"
 	"time"
@@ -96,6 +99,15 @@ func j2Jobs(pool *pgxpool.Pool, cfg config.Config, embeddings embedding.Service,
 		out = append(out, worker.Job())
 	} else {
 		slog.Info("knowledge graph worker disabled (set KNOWLEDGE_GRAPH_WORKER_ENABLED=true to enable)")
+	}
+	// Go-only: memories without chunks, such as notes that lost them, get them. It runs with
+	// embeddings off too, because chunks are also found by their words.
+	if cfg.LVEnvironment != "test" {
+		indexer := chunkindex.NewIndexer(chunkindex.NewChunkRepository(pool), embeddings, chunkindex.NewLinkRepository(pool))
+		out = append(out, (&workers.ChunkBackfill{
+			Pool: pool, Backfill: chunkindex.NewBackfiller(pool, vaultpaths.Paths{Root: cfg.VaultRootPath}, indexer),
+			Logger: slog.Default().With("label", "lv.chunk.backfill"), Pause: time.Second,
+		}).Job())
 	}
 	// Swift checks only this flag (no LV_ENVIRONMENT test guard).
 	if strings.ToLower(cfg.SynthesisWorkerEnabled) == "true" {

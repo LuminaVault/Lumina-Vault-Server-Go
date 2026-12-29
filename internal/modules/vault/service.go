@@ -268,22 +268,7 @@ func (f *Files) Write(ctx context.Context, in WriteInput) (*WriteResult, error) 
 	}
 	var memoryID *uuid.UUID
 	if isNote {
-		memoryID = f.upsertNoteMemory(ctx, tenant, savedID, spaceID, safe, in.Data, meta)
-	}
-	// UpdateContent drops a note's chunks, so every note write re-indexes: chunks for
-	// retrieval and [[wikilinks]] for backlinks and the graph. Then the vault's
-	// pending links re-resolve, since this note may be the one they point at.
-	if memoryID != nil && f.indexer != nil {
-		if content, ok := vaultfiles.DecodeUTF8(in.Data); ok {
-			f.indexer.IndexBestEffort(ctx, chunkindex.IndexParams{
-				Tenant: tenant, MemoryID: *memoryID, VaultFileID: &savedID, SpaceID: spaceID,
-				SourcePath: &safe, Content: content,
-			})
-			// Links elsewhere that were waiting for this note now find it.
-			if !in.DeferReresolve {
-				f.indexer.ReresolvePendingBestEffort(ctx, tenant)
-			}
-		}
+		memoryID = f.saveNoteMemory(ctx, tenant, savedID, spaceID, safe, in.Data, meta, in.DeferReresolve)
 	}
 	// An unfiled note gets a Space suggestion in the background.
 	if !in.Quiet && isNote && spaceID == nil && f.filing != nil {
@@ -319,10 +304,36 @@ func (f *Files) spaceFor(ctx context.Context, tenant uuid.UUID, path string, giv
 	return f.store.SpaceIDForPath(ctx, tenant, path)
 }
 
+// saveNoteMemory is what every write of a note's file ends with: its recall memory,
+// then its index. UpdateContent drops the note's chunks, so a write that skipped the
+// index would take the note out of line search until its next save. The index holds
+// chunks for retrieval and [[wikilinks]] for backlinks and the graph. Then the vault's
+// pending links re-resolve, since this note may be the one they point at, unless
+// deferReresolve leaves that to the caller. The result is nil when the note got no
+// memory.
+func (f *Files) saveNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, spaceID *uuid.UUID, path string, data []byte, sidecar *vaultfiles.Metadata, deferReresolve bool) *uuid.UUID {
+	memoryID := f.upsertNoteMemory(ctx, tenant, fileID, spaceID, path, data, sidecar)
+	if memoryID == nil || f.indexer == nil {
+		return memoryID
+	}
+	content, ok := vaultfiles.DecodeUTF8(data)
+	if !ok {
+		return memoryID
+	}
+	f.indexer.IndexBestEffort(ctx, chunkindex.IndexParams{
+		Tenant: tenant, MemoryID: *memoryID, VaultFileID: &fileID, SpaceID: spaceID,
+		SourcePath: &path, Content: content,
+	})
+	if !deferReresolve {
+		f.indexer.ReresolvePendingBestEffort(ctx, tenant)
+	}
+	return memoryID
+}
+
 // upsertNoteMemory gives a written note its recall memory, keyed on the vault
 // file. The file write already succeeded, so a failure is logged and the result
-// has no memory. Text that isn't UTF-8 has no memory at all. Indexing (chunks and
-// wikilinks) runs after it in Write, since UpdateContent deletes the note's chunks.
+// has no memory. Text that isn't UTF-8 has no memory at all. Callers want
+// saveNoteMemory, which also indexes the note.
 func (f *Files) upsertNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, spaceID *uuid.UUID, path string, data []byte, sidecar *vaultfiles.Metadata) *uuid.UUID {
 	content, ok := vaultfiles.DecodeUTF8(data)
 	if f.embeddings == nil || !ok || content == "" {
@@ -336,13 +347,13 @@ func (f *Files) upsertNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, 
 	return &id
 }
 
-// restoreNoteMemory is upsertNoteMemory for a file brought back from the trash or
+// restoreNoteMemory is saveNoteMemory for a file brought back from the trash or
 // the history. Deleting a file deletes its memory, and with it the record that the
 // server wrote the file, so a generated one is indexed as such again.
 func (f *Files) restoreNoteMemory(ctx context.Context, tenant, fileID uuid.UUID, spaceID *uuid.UUID, path string, data []byte, sidecar *vaultfiles.Metadata) {
 	content, ok := vaultfiles.DecodeUTF8(data)
 	if !ok || f.indexer == nil || !chunkindex.IsGeneratedPath(path) {
-		f.upsertNoteMemory(ctx, tenant, fileID, spaceID, path, data, sidecar)
+		f.saveNoteMemory(ctx, tenant, fileID, spaceID, path, data, sidecar, false)
 		return
 	}
 	chunkindex.NewGeneratedNotes(f.memories, f.indexer).IndexBestEffort(ctx, chunkindex.GeneratedNote{
