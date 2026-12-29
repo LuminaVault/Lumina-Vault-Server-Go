@@ -204,7 +204,7 @@ func (s *MemoService) dispatch(ctx context.Context, tenant uuid.UUID, call toolC
 			seen[hit.ID] = true
 			*consulted = append(*consulted, hit.ID)
 		}
-		rows[i] = map[string]string{"id": ids.Upper(hit.ID), "content": hit.Content, "distance": strconv.FormatFloat(float64(hit.Distance), 'g', -1, 32)}
+		rows[i] = map[string]string{"id": ids.Upper(hit.ID), "content": hit.Excerpt(args.Query), "distance": strconv.FormatFloat(float64(hit.Distance), 'g', -1, 32)}
 	}
 	return encodeTool(map[string]any{"status": "ok", "results": rows})
 }

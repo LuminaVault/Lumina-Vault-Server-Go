@@ -350,7 +350,7 @@ func (m *Module) stream(c *echo.Context) error {
 			return err
 		}
 		for _, h := range hits {
-			grounding = append(grounding, h.Content)
+			grounding = append(grounding, h.Excerpt(prompt))
 		}
 	}
 	ps := participants(body.Participants)

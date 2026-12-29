@@ -298,6 +298,40 @@ func TestSavedMemoryIsSearchableAndAttributed(t *testing.T) {
 	require.Equal(t, "preference", kind)
 }
 
+func TestLongMemoriesComeBackAsMarkedExcerpts(t *testing.T) {
+	v := setup(t)
+	ctx := context.Background()
+	key := writeKey(v, alice, "laptop")
+	query := "where is the zebralamp"
+	vec, err := embedding.Deterministic{}.Embed(ctx, query, alice)
+	require.NoError(t, err)
+	long := strings.Repeat("The quarterly report lists what the team did. ", 20_000) + "Marcus keeps the zebralamp in the cupboard."
+	saved, err := memorystore.New(v.pool, nil).CreateEmbedded(ctx, alice, long, vec)
+	require.NoError(t, err)
+	_, err = v.pool.Exec(ctx, `UPDATE memories SET kind = 'decision' WHERE id = $1`, saved.ID)
+	require.NoError(t, err)
+	short, _ := v.call(key, "memory_save", map[string]any{"content": "Prefers Python for scripts.", "kind": "preference"})
+
+	rows := func(list any) map[string]map[string]any {
+		out := map[string]map[string]any{}
+		for _, row := range list.([]any) {
+			out[row.(map[string]any)["memoryID"].(string)] = row.(map[string]any)
+		}
+		return out
+	}
+	found, _ := v.call(key, "search", map[string]any{"query": query, "limit": 50})
+	started, _ := v.call(key, "memory_context", map[string]any{})
+	for name, list := range map[string]map[string]map[string]any{"search": rows(found["results"]), "memory_context": rows(started["memories"])} {
+		cut := list[strings.ToUpper(saved.ID.String())]
+		require.Equal(t, true, cut["truncated"], name)
+		require.Less(t, len(cut["text"].(string)), 2*memorystore.MaxExcerptCharacters, name)
+		whole := list[short["memoryID"].(string)]
+		require.Equal(t, "Prefers Python for scripts.", whole["text"], name)
+		require.NotContains(t, whole, "truncated", name)
+	}
+	require.Contains(t, rows(found["results"])[strings.ToUpper(saved.ID.String())]["text"], "zebralamp in the cupboard.")
+}
+
 func TestUpdateReplacesAndForgetRemoves(t *testing.T) {
 	v := setup(t)
 	key := writeKey(v, alice, "k")

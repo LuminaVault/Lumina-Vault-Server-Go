@@ -375,6 +375,36 @@ func testSkillRunner(t *testing.T, v dbEnv) {
 		require.Len(t, memories(t, tenant), 2, "the same day's brief keeps one memory")
 	})
 
+	t.Run("long memories and files are cut before the model reads them", func(t *testing.T) {
+		tenant := v.user()
+		query := "where is the zebralamp"
+		vec, err := embedding.Deterministic{}.Embed(ctx, query, tenant)
+		require.NoError(t, err)
+		long := strings.Repeat("The quarterly report lists what the team did. ", 20_000) + "Marcus keeps the zebralamp in the cupboard."
+		_, err = memorystore.New(v.pool, nil).CreateEmbedded(ctx, tenant, long, vec)
+		require.NoError(t, err)
+		_, err = v.pool.Exec(ctx, `INSERT INTO vault_files (id, tenant_id, path, content_type, size_bytes, sha256, created_at, updated_at)
+			VALUES (gen_random_uuid(), $1, 'report.md', 'text/markdown', $2, 'x', now(), now())`, tenant, len(long))
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(v.paths.Raw(tenant), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(v.paths.Raw(tenant), "report.md"), []byte(long), 0o600))
+		transport := &scriptedTransport{steps: []string{
+			toolCallStep("session_search", `{"query":"`+query+`"}`),
+			toolCallStep("vault_read", `{"path":"report.md"}`),
+			contentStep("In the cupboard."),
+		}}
+		mf := testManifest("long", []string{"session_search", "vault_read"}, nil)
+		_, err = v.runner(runnerDeps{transport: transport}).Run(ctx, mf, runUser{tenant: tenant, tier: "trial", username: "u"}, nil, nil)
+		require.NoError(t, err)
+		calls := transport.payloads()
+		require.Len(t, calls, 3)
+		require.Contains(t, string(calls[1]), "zebralamp in the cupboard.")
+		require.Less(t, len(calls[1]), 4*memorystore.MaxExcerptCharacters)
+		require.Contains(t, string(calls[2]), `\"truncated\":\"true\"`)
+		require.Greater(t, len(calls[2]), maxVaultReadCharacters)
+		require.Less(t, len(calls[2]), maxVaultReadCharacters+5*memorystore.MaxExcerptCharacters)
+	})
+
 	// The reflection skills' memo: {slug} is the run's topic, and autosave: false
 	// writes it only when the run asked to save.
 	t.Run("reflection memos are per topic and only saved on request", func(t *testing.T) {

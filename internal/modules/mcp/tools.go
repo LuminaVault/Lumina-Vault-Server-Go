@@ -203,6 +203,16 @@ func asValue(v any) (any, error) {
 	return out, json.Unmarshal(b, &out)
 }
 
+// setText puts a memory's text in row, cut to the part about query when it is long.
+// A cut one says so: the whole document is behind the read tool.
+func setText(row map[string]any, content, query string) {
+	text := memorystore.Excerpt(content, query)
+	row["text"] = text
+	if text != content {
+		row["truncated"] = true
+	}
+}
+
 func (s *Service) search(ctx context.Context, args map[string]any, tenant uuid.UUID) (map[string]any, error) {
 	query, ok := argString(args, "query")
 	if !ok || swiftstr.TrimWhitespaces(query) == "" {
@@ -229,7 +239,8 @@ func (s *Service) search(ctx context.Context, args map[string]any, tenant uuid.U
 	}
 	results := make([]any, 0, len(hits))
 	for _, hit := range hits {
-		row := map[string]any{"memoryID": ids.Upper(hit.ID), "text": hit.Content}
+		row := map[string]any{"memoryID": ids.Upper(hit.ID)}
+		setText(row, hit.Content, query)
 		if hit.Snippet != nil {
 			row["snippet"] = *hit.Snippet
 		}
@@ -392,7 +403,8 @@ func (s *Service) memoryContext(ctx context.Context, args map[string]any, tenant
 		if err := rows.Scan(&id, &kind, &content, &createdAt); err != nil {
 			return nil, err
 		}
-		row := map[string]any{"memoryID": ids.Upper(id), "kind": nil, "text": content, "savedAt": nil}
+		row := map[string]any{"memoryID": ids.Upper(id), "kind": nil, "savedAt": nil}
+		setText(row, content, "")
 		if kind != nil {
 			row["kind"] = *kind
 		}

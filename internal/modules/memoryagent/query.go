@@ -67,7 +67,7 @@ func hitDTO(h memorystore.SearchResult) HitDTO {
 }
 
 // BuildQueryPrompt is QueryController.buildPrompt: the system prompt that grounds the
-// streaming reply in retrieved memories.
+// streaming reply in retrieved memories, each cut to the part about query when long.
 func BuildQueryPrompt(query string, hits []memorystore.SearchResult, identityGuard bool) []llm.ChatMessage {
 	context := "(no relevant memories were found)"
 	if len(hits) > 0 {
@@ -85,7 +85,7 @@ func BuildQueryPrompt(query string, hits []memorystore.SearchResult, identityGua
 			if hit.Citation != nil {
 				locator = " [" + hit.Citation.DisplayTrail() + "]"
 			}
-			lines[i] = "[" + strconv.Itoa(i+1) + "] [" + provenance + "]" + locator + " " + hit.Content
+			lines[i] = "[" + strconv.Itoa(i+1) + "] [" + provenance + "]" + locator + " " + hit.Excerpt(query)
 		}
 		context = strings.Join(lines, "\n\n")
 	}
