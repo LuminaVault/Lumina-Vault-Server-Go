@@ -2601,3 +2601,7 @@ Swift counts every chat request on `conversationByUser`: the inbox, the list, op
 ### Chat sources cite the lines they came from
 
 Swift's chat sends a source as id, content, distance and date, and drops where in the note it was found, while `/v1/query` sends it. The chat stream, the local prepare answer and the local search tool now send the same `citation` (path, headings, lines) for a hit on lines of a note, so the source chip can show and open them. A hit on a whole memory still has none. The `snippet` stays out, because its match marks would show in the web chip's tooltip. Tests: `TestStreamSourcesCiteTheLinesOfANote`, `TestStreamSourceWithoutLinesHasNoCitation`, `TestLocalSourcesCiteTheLinesOfANote` (`internal/modules/chat`). No parity scenario has a chat source with lines.
+
+### Prompts don't call a memory "legacy"
+
+Swift puts a hit's source kind before it in the chat and `/v1/query` prompts. A saved note's memory has no recorded source, which reads as `legacy`, and the model told people that a note they had just written may be out of date. Go writes `saved memory` for those hits (`memorystore.SearchResult.PromptLabel`). The other labels are the same as in Swift.

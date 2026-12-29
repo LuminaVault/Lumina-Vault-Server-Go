@@ -81,19 +81,11 @@ func BuildQueryPrompt(query string, hits []memorystore.SearchResult, identityGua
 	if len(hits) > 0 {
 		lines := make([]string, len(hits))
 		for i, hit := range hits {
-			provenance := hit.Source
-			if hit.Provider != nil && hit.Model != nil {
-				if identityGuard {
-					provenance = "prior assistant output"
-				} else {
-					provenance = "prior model output from " + *hit.Provider + "/" + *hit.Model
-				}
-			}
 			locator := ""
 			if hit.Citation != nil {
 				locator = " [" + hit.Citation.DisplayTrail() + "]"
 			}
-			lines[i] = "[" + strconv.Itoa(i+1) + "] [" + provenance + "]" + locator + " " + hit.Excerpt(query)
+			lines[i] = "[" + strconv.Itoa(i+1) + "] [" + hit.PromptLabel(identityGuard) + "]" + locator + " " + hit.Excerpt(query)
 		}
 		context = strings.Join(lines, "\n\n")
 	}

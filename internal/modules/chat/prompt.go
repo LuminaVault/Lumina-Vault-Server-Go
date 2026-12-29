@@ -285,15 +285,7 @@ func BuildPrompt(history []llm.ChatMessage, hits []memorystore.SearchResult, sch
 	if len(hits) > 0 {
 		lines := make([]string, len(hits))
 		for i, hit := range hits {
-			provenance := hit.Source
-			if hit.Provider != nil && hit.Model != nil {
-				if identityGuard {
-					provenance = "prior assistant output"
-				} else {
-					provenance = "prior model output from " + *hit.Provider + "/" + *hit.Model
-				}
-			}
-			lines[i] = "[" + strconv.Itoa(i+1) + "] [" + provenance + "] " + hit.Excerpt(question)
+			lines[i] = "[" + strconv.Itoa(i+1) + "] [" + hit.PromptLabel(identityGuard) + "] " + hit.Excerpt(question)
 		}
 		context = strings.Join(lines, "\n\n")
 	}

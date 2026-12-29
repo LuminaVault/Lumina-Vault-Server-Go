@@ -175,6 +175,21 @@ type SearchResult struct {
 	LexicalScore *float32
 }
 
+// PromptLabel says where the hit came from, for a prompt that lists it. SourceLegacy
+// only means that no source was recorded, as for every saved note, but a model takes
+// the word to mean out of date. identityGuard leaves out the provider's name.
+func (r SearchResult) PromptLabel(identityGuard bool) string {
+	switch {
+	case r.Provider != nil && r.Model != nil && identityGuard:
+		return "prior assistant output"
+	case r.Provider != nil && r.Model != nil:
+		return "prior model output from " + *r.Provider + "/" + *r.Model
+	case r.Source == SourceLegacy:
+		return "saved memory"
+	}
+	return r.Source
+}
+
 // Contribution is MemoryContributionInput.
 type Contribution struct {
 	Operation       string
