@@ -19,7 +19,7 @@ This one file covers three code repos:
 ## Where it stands
 
 - No pull request is open in these repos.
-- The first group of tickets, "P0, fix first", has 21 tickets. Eleven are closed.
+- The first group of tickets, "P0, fix first", has 24 tickets. Eleven are closed.
 - Nothing in P1 to P9 has started.
 - Production runs everything on `main`, in the server and the web app.
 
@@ -39,8 +39,8 @@ In this order. The number is the issue in the infra repo.
 - [ ] #1011: the owner runs the count from the issue. The repair itself waits for their yes.
 - [ ] #922: analyse links inside an import (server). Free to start.
 - [ ] #1012: opening the web app without a connection (web). Free to start.
-- [ ] #927, #929, #930, #931: iPhone fixes. Build on branches and ask before merging.
-- [ ] P1 to P9: 77 tickets. Take them in the order of #919.
+- [ ] #1050, #1051, #1052, then #927, #929, #930, #931: iPhone fixes. Build on branches and ask before merging.
+- [ ] P1 to P9: 79 tickets. Take them in the order of #919.
 
 ### Blocked
 
