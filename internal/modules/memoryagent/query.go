@@ -49,20 +49,28 @@ func errorEvent(err error) StreamEvent {
 	return StreamEvent{Type: "error", Payload: e.Message, Code: e.Code, CTA: e.CTA}
 }
 
+// NewCitationDTO is where a hit came from on the wire. A nil citation, a hit on a
+// whole memory, stays absent.
+func NewCitationDTO(c *memorystore.Citation) *CitationDTO {
+	if c == nil {
+		return nil
+	}
+	dto := &CitationDTO{
+		ChunkID: c.ChunkID, DocumentID: c.DocumentID, Path: c.Path,
+		HeadingPath: c.HeadingPath, StartLine: c.StartLine, EndLine: c.EndLine,
+	}
+	if dto.HeadingPath == nil {
+		dto.HeadingPath = []string{}
+	}
+	return dto
+}
+
 func hitDTO(h memorystore.SearchResult) HitDTO {
 	dto := HitDTO{ID: wire.UUID{UUID: h.ID}, Content: h.Content, Distance: wire.Float32(h.Distance), Snippet: h.Snippet}
 	if h.CreatedAt != nil {
 		dto.CreatedAt = &wire.Time{Time: *h.CreatedAt}
 	}
-	if c := h.Citation; c != nil {
-		dto.Citation = &CitationDTO{
-			ChunkID: c.ChunkID, DocumentID: c.DocumentID, Path: c.Path,
-			HeadingPath: c.HeadingPath, StartLine: c.StartLine, EndLine: c.EndLine,
-		}
-		if dto.Citation.HeadingPath == nil {
-			dto.Citation.HeadingPath = []string{}
-		}
-	}
+	dto.Citation = NewCitationDTO(h.Citation)
 	return dto
 }
 

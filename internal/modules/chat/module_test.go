@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"lumina/internal/auth"
+	"lumina/internal/chunkindex"
 	"lumina/internal/config"
 	"lumina/internal/dbtest"
 	"lumina/internal/embedding"
@@ -112,6 +113,7 @@ func newEnvWith(t *testing.T, runs HermesRuns, fixPrepare bool) env {
 		Stream:       stream,
 		FollowUps:    &memoryagent.FollowUpGenerator{Transport: noTransport{}, DefaultModel: "test"},
 		Memories:     memorystore.New(pool, nil),
+		Hybrid:       chunkindex.NewHybrid(memorystore.New(pool, nil), chunkindex.NewChunkRepository(pool)),
 		Embeddings:   embedding.Deterministic{},
 		Preferences:  llm.NewPreferenceRepository(pool),
 		Traces:       llm.PGMeters{Pool: pool}.TraceRecorder(),
@@ -685,6 +687,102 @@ func TestLocalSearchToolAnswersWithAnExcerpt(t *testing.T) {
 	assert.Less(t, len(answer.Content), 2*memorystore.MaxExcerptCharacters)
 	require.Len(t, answer.Sources, 1)
 	assert.Equal(t, long, answer.Sources[0].Content, "the app still gets the whole memory")
+}
+
+// MARK: - sources
+
+const lampNote = "---\nstatus: Doing\n---\n# Lamps\n\nIntro.\n\n## Cupboard\n\nMarcus keeps the zebralamp here.\n"
+
+// lampSource checks a chat source found by line in lampNote: the path the vault opens
+// and lines counted from the top of the file, its properties included.
+func lampSource(t *testing.T, source memoryagent.HitDTO) {
+	t.Helper()
+	assert.Contains(t, source.Content, "zebralamp")
+	assert.NotContains(t, source.Content, "status: Doing", "the hit is the lines, not the whole note")
+	require.NotNil(t, source.Citation)
+	require.NotNil(t, source.Citation.Path)
+	assert.Equal(t, "inbox/lamps.md", *source.Citation.Path)
+	assert.Equal(t, []string{"Lamps", "Cupboard"}, source.Citation.HeadingPath)
+	lines := strings.Split(lampNote, "\n")
+	require.LessOrEqual(t, source.Citation.EndLine, len(lines))
+	assert.Equal(t, "## Cupboard", lines[source.Citation.StartLine-1])
+	assert.Contains(t, strings.Join(lines[source.Citation.StartLine-1:source.Citation.EndLine], "\n"), "zebralamp")
+	assert.Nil(t, source.Snippet, "its match marks would show in the chip's tooltip")
+}
+
+// note stores content as a memory, and by line under path when there is one.
+func (v env) note(user uuid.UUID, path, content string) {
+	v.t.Helper()
+	ctx := context.Background()
+	vec, err := embedding.Deterministic{}.Embed(ctx, content, user)
+	require.NoError(v.t, err)
+	memory, err := memorystore.New(v.pool, nil).CreateEmbedded(ctx, user, content, vec)
+	require.NoError(v.t, err)
+	if path == "" {
+		return
+	}
+	indexer := chunkindex.NewIndexer(chunkindex.NewChunkRepository(v.pool), embedding.Deterministic{}, nil)
+	written, err := indexer.Index(ctx, chunkindex.IndexParams{Tenant: user, MemoryID: memory.ID, SourcePath: &path, Content: content})
+	require.NoError(v.t, err)
+	require.Positive(v.t, written)
+}
+
+// streamSources asks query in a new conversation and returns its source frames.
+func (v env) streamSources(user uuid.UUID, query string) []memoryagent.HitDTO {
+	v.t.Helper()
+	path := "/v1/conversations/" + v.create(user, `{"title":"x"}`).ID.String() + "/messages/stream"
+	rec := v.do(user, http.MethodPost, path, `{"content":"`+query+`"}`)
+	require.Equal(v.t, http.StatusOK, rec.Code, rec.Body.String())
+	var out []memoryagent.HitDTO
+	for _, frame := range frames(v.t, rec.Body.String()) {
+		if frame["type"] != "source" {
+			continue
+		}
+		raw, err := json.Marshal(frame["payload"])
+		require.NoError(v.t, err)
+		var hit memoryagent.HitDTO
+		require.NoError(v.t, json.Unmarshal(raw, &hit))
+		out = append(out, hit)
+	}
+	return out
+}
+
+func TestStreamSourcesCiteTheLinesOfANote(t *testing.T) {
+	v := newEnv(t, nil)
+	user := v.tenant()
+	v.note(user, "inbox/lamps.md", lampNote)
+	sources := v.streamSources(user, "zebralamp")
+	require.Len(t, sources, 1)
+	lampSource(t, sources[0])
+}
+
+func TestStreamSourceWithoutLinesHasNoCitation(t *testing.T) {
+	v := newEnv(t, nil)
+	user := v.tenant()
+	v.note(user, "", "Marcus keeps the zebralamp in the cupboard.")
+	sources := v.streamSources(user, "zebralamp")
+	require.Len(t, sources, 1)
+	assert.Nil(t, sources[0].Citation)
+}
+
+func TestLocalSourcesCiteTheLinesOfANote(t *testing.T) {
+	v := newEnvWith(t, nil, true)
+	user := v.tenant()
+	v.note(user, "inbox/lamps.md", lampNote)
+	base := "/v1/conversations/" + v.create(user, `{"title":"x"}`).ID.String()
+	rec := v.do(user, http.MethodPost, base+"/messages/prepare", `{"content":"zebralamp"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var prep prepareResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &prep))
+	require.Len(t, prep.Sources, 1)
+	lampSource(t, prep.Sources[0])
+
+	rec = v.do(user, http.MethodPost, base+"/local-executions/"+prep.ExecutionID.String()+"/tools", `{"name":"memory_search","query":"zebralamp"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var answer toolResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &answer))
+	require.Len(t, answer.Sources, 1)
+	lampSource(t, answer.Sources[0])
 }
 
 // MARK: - spec
