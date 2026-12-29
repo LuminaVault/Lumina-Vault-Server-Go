@@ -18,7 +18,8 @@ import (
 // ChunkBackfill puts memories that have no chunks back in line search, for every tenant:
 // notes, and also memories with no file. Go-only. A note loses its chunks when its
 // memory is rewritten and the indexing after it fails or, before it was added to every
-// write, never ran. Once all are indexed a run finds nothing to do and makes no
+// write, never ran. It makes no memory: a brief or memo without one stays so, since the
+// user may have deleted it. Once all are indexed a run finds nothing to do and makes no
 // embedding call.
 type ChunkBackfill struct {
 	Pool     *pgxpool.Pool
@@ -36,7 +37,7 @@ const chunkBackfillMaxPasses = 200
 
 // Run backfills each tenant once. A tenant that fails doesn't stop the others.
 func (j *ChunkBackfill) Run(ctx context.Context) (indexed, failed int, err error) {
-	rows, err := j.Pool.Query(ctx, `SELECT tenant_id FROM memories UNION SELECT tenant_id FROM vault_files ORDER BY 1`)
+	rows, err := j.Pool.Query(ctx, `SELECT DISTINCT tenant_id FROM memories ORDER BY 1`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("chunk backfill: tenants: %w", err)
 	}
@@ -67,7 +68,7 @@ func (j *ChunkBackfill) tenant(ctx context.Context, tenant uuid.UUID) (indexed, 
 		batch = chunkindex.DefaultBackfillBatchSize
 	}
 	for range chunkBackfillMaxPasses {
-		result, err := j.Backfill.Backfill(ctx, tenant, batch)
+		result, err := j.Backfill.BackfillExisting(ctx, tenant, batch)
 		if err != nil {
 			return indexed, failed, err
 		}

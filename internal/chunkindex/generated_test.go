@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -124,6 +125,9 @@ func testBackfillGenerated(t *testing.T, pool *pgxpool.Pool) {
 		})
 		require.NoError(t, err)
 	}
+	written := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+	_, err = pool.Exec(ctx, `UPDATE vault_files SET created_at = $1 WHERE tenant_id = $2 AND path = 'memos/2026-12-01/daily-brief.md'`, written, tenant)
+	require.NoError(t, err)
 	indexer := NewIndexer(NewChunkRepository(pool), embedding.Deterministic{}, NewLinkRepository(pool))
 	backfill := NewBackfiller(pool, paths, indexer)
 
@@ -147,6 +151,9 @@ func testBackfillGenerated(t *testing.T, pool *pgxpool.Pool) {
 	for _, word := range []string{"zarquonupload", "zarquonother"} {
 		require.Nil(t, finding(t, pool, tenant, word), word)
 	}
+	var dated time.Time
+	require.NoError(t, pool.QueryRow(ctx, `SELECT created_at FROM memories WHERE tenant_id = $1 AND content LIKE '%zarquonmonday%'`, tenant).Scan(&dated))
+	require.WithinDuration(t, written, dated, 0, "an old brief is not new")
 	own, err := repo.NoteIDByVaultFile(ctx, tenant, read)
 	require.NoError(t, err)
 	require.NotNil(t, own)

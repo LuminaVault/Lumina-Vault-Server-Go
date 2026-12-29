@@ -149,3 +149,31 @@ func TestChunkBackfillGivesANotesLinesToTheNote(t *testing.T) {
 	require.Equal(t, 1, indexed)
 	require.Contains(t, v.chunks(note), "zarquonlamp")
 }
+
+// Only the owner's tools make memories for files the server wrote. The job would bring
+// back one the user deleted, and dates old briefs today.
+func TestChunkBackfillMakesNoMemoryForABrief(t *testing.T) {
+	v := newChunkBackfillEnv(t)
+	amy := v.tenant("amy")
+	_, deleted := v.note(amy, "memos/2026-12-01/daily-brief.md", "Old brief zarquonmonday.")
+	v.exec(`DELETE FROM memories WHERE id = $1`, deleted)
+	read, own := v.note(amy, "memos/2026-12-02/daily-brief.md", "Read brief zarquonread.")
+	v.exec(`DELETE FROM memories WHERE id = $1`, own)
+	fact, err := v.memories.Create(t.Context(), memorystore.CreateParams{
+		Tenant: amy, Content: "A fact from the brief.", SourceVaultFileID: &read,
+		Contribution: &memorystore.Contribution{Operation: memorystore.OperationCreate, Actor: memorystore.ActorModel, Source: memorystore.SourceKnowledgeCompile},
+	})
+	require.NoError(t, err)
+	_, kept := v.note(amy, "memos/2026-12-03/daily-brief.md", "Kept brief zarquonkept.")
+	v.exec(`UPDATE memories SET origin_kind = 'skill' WHERE id = $1`, kept)
+
+	indexed, failed, err := v.job.Run(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, failed)
+	require.Equal(t, 1, indexed)
+	require.Contains(t, v.chunks(kept), "zarquonkept", "a brief that has a memory is still repaired")
+	require.Empty(t, v.chunks(fact.ID), "the brief's text does not come back under a fact")
+	all, err := v.memories.List(t.Context(), amy)
+	require.NoError(t, err)
+	require.Len(t, all, 2, "no memory was made")
+}
