@@ -1,6 +1,6 @@
 # Handoff: LuminaVault server, web and iPhone
 
-> Written 2026-12-29, at server `main` = `e643a771`, web `main` = `b2fc3902`, iPhone `main` = `d16cc20`. This is a snapshot: check `git log` for what changed since, and update it when you hand over again. This repo is public, so nothing private goes in here.
+> Written 2026-12-29, at server `main` = `607c8c57`, web `main` = `b2fc3902`, iPhone `main` = `d16cc20`. This is a snapshot: check `git log` for what changed since, and update it when you hand over again. This repo is public, so nothing private goes in here.
 
 ## Where to look first
 
@@ -19,15 +19,14 @@ This one file covers three code repos:
 ## Where it stands
 
 - No pull request is open in these repos.
-- The first group of tickets, "P0, fix first", has 21 tickets. Nine are closed.
+- The first group of tickets, "P0, fix first", has 21 tickets. Eleven are closed.
 - Nothing in P1 to P9 has started.
-- Server #230 and #231 are on `main` and not yet in production.
+- Production runs everything on `main`, in the server and the web app.
 
 ### Tested, and not
 
-- All nine checks passed on #230 and on #231, including the comparison with the old Swift server. The combined `main` was still being checked when this was written.
-- Chat sources with line numbers (#229) and properties after an edit (web #190) were checked by hand in production.
-- **Not checked by hand yet:** #230 and #231 in production.
+- CI is green on server `main` at `e643a771`; only this file changed after it.
+- Checked by hand in production: chat sources with line numbers (#229), old briefs (#230), the source label in chat (#231) and properties after an edit (web #190).
 - **Never done:** web dictation with a real recording in Chrome and in Safari, and an import of a real Notion export.
 - **Staging cannot prove AI answers.** It runs a stub model and has no public address.
 
@@ -35,7 +34,6 @@ This one file covers three code repos:
 
 In this order. The number is the issue in the infra repo.
 
-- [ ] #1043 and #1044: check staging, promote #230 and #231, then check production. Old briefs must leave the top of Memories, and chat must not call a new note "legacy".
 - [ ] #1010: after 07:00 UTC, check that the daily brief ran and arrived, then close.
 - [ ] #924: the owner tries web dictation in Chrome and in Safari, then close.
 - [ ] #1011: the owner runs the count from the issue. The repair itself waits for their yes.
