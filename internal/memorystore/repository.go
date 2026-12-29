@@ -93,6 +93,8 @@ type CreateParams struct {
 	OriginConversationMessageID *uuid.UUID
 	// Kind is nil when unclassified.
 	Kind *string
+	// CreatedAt is nil for now.
+	CreatedAt *time.Time
 }
 
 // Create is the tenant-direct create: the memory, then a provenance row. They are
@@ -117,11 +119,11 @@ func (r *Repository) Create(ctx context.Context, p CreateParams) (*Memory, error
 			id, tenant_id, content, embedding, tags, source_vault_file_id,
 			space_id, review_state, origin_kind, origin_source_id,
 			origin_provider, origin_model, origin_conversation_message_id, kind, created_at
-		) VALUES ($1, $2, $3, $4::vector, $5::text[], $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+		) VALUES ($1, $2, $3, $4::vector, $5::text[], $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamptz, NOW()))
 		RETURNING `+memoryColumns,
 		id, p.Tenant, p.Content, VectorArg(p.Embedding), tags, p.SourceVaultFileID, p.SpaceID, reviewState,
 		contribution.Source, contribution.SourceReference, contribution.Provider, contribution.Model,
-		p.OriginConversationMessageID, p.Kind))
+		p.OriginConversationMessageID, p.Kind, p.CreatedAt))
 	if err != nil {
 		return nil, fmt.Errorf("memorystore: create: %w", err)
 	}

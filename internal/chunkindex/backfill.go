@@ -60,18 +60,39 @@ func (b *Backfiller) Backfill(ctx context.Context, tenant uuid.UUID, batchSize i
 	if err := b.backfillGenerated(ctx, tenant, limit, &result); err != nil {
 		return BackfillResult{}, err
 	}
+	if err := b.backfillMemories(ctx, tenant, limit, true, &result); err != nil {
+		return BackfillResult{}, err
+	}
+	b.log(ctx, tenant, result)
+	return result, nil
+}
+
+// BackfillExisting is Backfill for a job that runs by itself: it makes no memory. A
+// generated file without one is left alone, because the user may have deleted it, and
+// so are the facts compiled from it, which would bring its text back.
+func (b *Backfiller) BackfillExisting(ctx context.Context, tenant uuid.UUID, batchSize int) (BackfillResult, error) {
+	result := BackfillResult{TenantID: ids.Upper(tenant)}
+	if err := b.backfillMemories(ctx, tenant, max(1, min(batchSize, 500)), false, &result); err != nil {
+		return BackfillResult{}, err
+	}
+	b.log(ctx, tenant, result)
+	return result, nil
+}
+
+// backfillMemories indexes memories without chunks until result holds limit.
+func (b *Backfiller) backfillMemories(ctx context.Context, tenant uuid.UUID, limit int, generatedFacts bool, result *BackfillResult) error {
 	var after uuid.UUID
 	for result.Scanned < limit {
-		page, err := b.candidates(ctx, tenant, after, limit)
+		page, err := b.candidates(ctx, tenant, after, limit, generatedFacts)
 		if err != nil {
-			return BackfillResult{}, err
+			return err
 		}
 		for _, c := range page {
 			if result.Scanned == limit {
 				break
 			}
-			if err := b.backfillMemory(ctx, tenant, c, &result); err != nil {
-				return BackfillResult{}, err
+			if err := b.backfillMemory(ctx, tenant, c, result); err != nil {
+				return err
 			}
 		}
 		if len(page) < limit {
@@ -79,9 +100,12 @@ func (b *Backfiller) Backfill(ctx context.Context, tenant uuid.UUID, batchSize i
 		}
 		after = page[len(page)-1].memoryID
 	}
+	return nil
+}
+
+func (b *Backfiller) log(ctx context.Context, tenant uuid.UUID, result BackfillResult) {
 	slog.InfoContext(ctx, fmt.Sprintf("chunk.backfill tenant=%s scanned=%d indexed=%d chunks=%d failed=%d",
 		ids.Upper(tenant), result.Scanned, result.Indexed, result.Chunks, result.Failed))
-	return result, nil
 }
 
 type backfillCandidate struct {
@@ -96,7 +120,8 @@ type backfillCandidate struct {
 // from one file share that file's chunks: once one of them holds the chunks, the
 // rest are done. When the file has a memory of its own, that one gets them: a save
 // replaces only the chunks of the note's own memory, so on a fact they would go stale.
-func (b *Backfiller) candidates(ctx context.Context, tenant, after uuid.UUID, limit int) ([]backfillCandidate, error) {
+// Without generatedFacts, facts compiled from a generated file are left out.
+func (b *Backfiller) candidates(ctx context.Context, tenant, after uuid.UUID, limit int, generatedFacts bool) ([]backfillCandidate, error) {
 	rows, err := b.pool.Query(ctx, `
 		SELECT m.id, m.content, m.space_id, m.source_vault_file_id, v.path
 		FROM memories m
@@ -120,8 +145,9 @@ func (b *Backfiller) candidates(ctx context.Context, tenant, after uuid.UUID, li
 		        AND note.tenant_id = m.tenant_id AND note.source_vault_file_id = m.source_vault_file_id
 		        AND note.origin_kind <> $4 AND note.review_state <> 'rejected'
 		  )
+		  AND ($5 OR m.origin_kind <> $4 OR v.path IS NULL OR v.path !~ $6)
 		ORDER BY m.id
-		LIMIT $3`, tenant, after, limit, memorystore.SourceKnowledgeCompile)
+		LIMIT $3`, tenant, after, limit, memorystore.SourceKnowledgeCompile, generatedFacts, generatedPathPattern)
 	if err != nil {
 		return nil, fmt.Errorf("chunkindex: backfill candidates: %w", err)
 	}
@@ -181,7 +207,7 @@ func (b *Backfiller) backfillMemory(ctx context.Context, tenant uuid.UUID, c bac
 // file is there. One that is missing, unreadable or blank is passed over.
 func (b *Backfiller) backfillGenerated(ctx context.Context, tenant uuid.UUID, limit int, result *BackfillResult) error {
 	rows, err := b.pool.Query(ctx, `
-		SELECT v.id, v.space_id, v.path
+		SELECT v.id, v.space_id, v.path, v.created_at
 		FROM vault_files v
 		WHERE v.tenant_id = $1
 		  AND v.path ~ $2
@@ -198,7 +224,7 @@ func (b *Backfiller) backfillGenerated(ctx context.Context, tenant uuid.UUID, li
 	}
 	notes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (GeneratedNote, error) {
 		n := GeneratedNote{Tenant: tenant}
-		err := row.Scan(&n.FileID, &n.SpaceID, &n.Path)
+		err := row.Scan(&n.FileID, &n.SpaceID, &n.Path, &n.WrittenAt)
 		return n, err
 	})
 	if err != nil {

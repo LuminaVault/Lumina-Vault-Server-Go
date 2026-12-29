@@ -9,6 +9,7 @@ import (
 	"lumina/internal/memorystore"
 	"lumina/internal/swiftstr"
 	"regexp"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -47,6 +48,8 @@ type GeneratedNote struct {
 	SpaceID *uuid.UUID
 	Path    string
 	Content string
+	// WrittenAt dates a new memory. Nil is now, right for a file just written.
+	WrittenAt *time.Time
 }
 
 // Index creates or updates the file's own memory, then its chunks and links. It
@@ -78,6 +81,7 @@ func (g *GeneratedNotes) Index(ctx context.Context, n GeneratedNote) (int, error
 		created, err := g.memories.Create(ctx, memorystore.CreateParams{
 			Tenant: n.Tenant, Content: n.Content, Embedding: vec, SourceVaultFileID: &n.FileID,
 			SpaceID: n.SpaceID, ReviewState: memorystore.ReviewAuto, Contribution: &contribution,
+			CreatedAt: n.WrittenAt,
 		})
 		if err != nil {
 			return 0, err
@@ -91,7 +95,7 @@ func (g *GeneratedNotes) Index(ctx context.Context, n GeneratedNote) (int, error
 }
 
 // IndexBestEffort is Index with failures logged and swallowed: the file is already
-// saved, and Backfill picks up one that was missed. A nil GeneratedNotes does nothing.
+// saved, and the admin and MCP backfill pick up one that was missed. A nil GeneratedNotes does nothing.
 func (g *GeneratedNotes) IndexBestEffort(ctx context.Context, n GeneratedNote) {
 	if g == nil {
 		return
