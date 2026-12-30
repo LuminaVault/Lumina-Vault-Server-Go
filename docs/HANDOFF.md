@@ -1,6 +1,6 @@
 # Handoff: LuminaVault server, web and iPhone
 
-> Written 2026-12-29, at server `main` = `607c8c57`, web `main` = `b2fc3902`, iPhone `main` = `d16cc20`. This is a snapshot: check `git log` for what changed since, and update it when you hand over again. This repo is public, so nothing private goes in here.
+> Written 2026-12-30, at server `main` = `f69470c3`, web `main` = `b2fc3902`, iPhone `main` = `68419ba4`. This is a snapshot: check `git log` for what changed since, and update it when you hand over again. This repo is public, so nothing private goes in here.
 
 ## Where to look first
 
@@ -12,16 +12,17 @@ This one file covers three code repos:
 |---|---|---|
 | `Lumina-Vault-Server-Go` | The API, in Go | Reaches staging by itself. Production needs a promotion pull request in the infra repo, merged by the owner |
 | `LuminaVaultWebApp` | The web app, SvelteKit on Cloudflare | Reaches staging by itself. Production is the `Deploy` workflow with `deploy_production=true` |
-| `LuminaVaultClient` | The iPhone app, SwiftUI | Nothing for users. Only P0 fixes are merged until 1.0 is approved, and each needs the owner's yes |
+| `LuminaVaultClient` | The iPhone app, SwiftUI | Uploads a TestFlight build by itself once its tests pass. The App Store is separate. Only P0 fixes are merged until 1.0 is approved, and each needs the owner's yes |
 
 `LuminaVaultShared` holds the types and the guided-start contract that iPhone and web share. `LuminaVaultServer` (Swift) is archived; do not work there.
 
 ## Where it stands
 
-- No pull request is open in these repos.
-- The first group of tickets, "P0, fix first", has 24 tickets. Eleven are closed.
+- Three iPhone pull requests are open: #288, #289 and #290. Merge #289 before or together with #290.
+- The first group of tickets, "P0, fix first", has 27 tickets. Fifteen are closed.
 - Nothing in P1 to P9 has started.
 - Production runs everything on `main`, in the server and the web app.
+- TestFlight build 244 has the iPhone fixes up to #286.
 
 ### Tested, and not
 
@@ -39,8 +40,9 @@ In this order. The number is the issue in the infra repo.
 - [ ] #1011: the owner runs the count from the issue. The repair itself waits for their yes.
 - [ ] #922: analyse links inside an import (server). Free to start.
 - [ ] #1012: opening the web app without a connection (web). Free to start.
-- [ ] #1050, #1051, #1052, then #927, #929, #930, #931: iPhone fixes. Build on branches and ask before merging.
-- [ ] P1 to P9: 79 tickets. Take them in the order of #919.
+- [ ] #1055, #1057, #1058: the three open iPhone pull requests. After the merge, wait for the tests on `main`, then close.
+- [ ] #927, #930, #931: iPhone fixes. Build on branches and ask before merging.
+- [ ] P1 to P9: 80 tickets. Take them in the order of #919.
 
 ### Blocked
 
@@ -87,6 +89,13 @@ bunx playwright test     # needs Playwright's Chromium
 
 **iPhone.** CI uses Xcode 26.4. Open `LuminaVaultClient.xcodeproj`, let it resolve packages, pick a simulator. Read `AGENTS.md` first.
 
+On Xcode 27, until #931 is done:
+
+- The package Grape does not build. In your own package checkout, in `Sources/Grape/Gestures/GraphDragGesture.swift`, remove `@inlinable` from the `@State` and public declarations and use `@usableFromInline` for the rest.
+- Test helpers written as an `actor` for one of the app's protocols do not compile, so run only the test files you need and leave the full suite to CI. A `@MainActor` class works on both versions.
+- Use an iOS 27 simulator. Tests crash on iOS 26.2 because of a Swift bug.
+- Run built tests with `xcodebuild test-without-building -xctestrun <file>`; otherwise every package is fetched again.
+
 ## Traps
 
 - **"Closes" closes too early.** A merge closes the ticket before the change is live. Reopen it until production is checked.
@@ -99,6 +108,8 @@ bunx playwright test     # needs Playwright's Chromium
 - **Three `RecapDialog` browser tests** failed on one Mac on an unchanged `main` and pass in CI.
 - **Read live settings from the infra repo on GitHub**, not from an old local copy.
 - **Many old local branches show as unmerged.** Pull requests are squashed, so git cannot tell. Look for the pull request before assuming work was lost.
+- **A macOS job that fails with "not acquired by Runner" never ran.** GitHub had no machine. Run it again.
+- **Format new Swift files** with the repo's `.swiftformat` before pushing. CI fails on an added file that is not formatted.
 
 ## Ground rules
 
